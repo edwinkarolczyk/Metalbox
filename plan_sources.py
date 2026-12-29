@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Niezależne źródła firmowego planu. Excel otwierany wyłącznie do wykonania kopii."""
 import fnmatch
+import hashlib
 import json
 import os
 import threading
@@ -132,6 +133,7 @@ class PlanSources:
     def _config_fingerprint(source: dict) -> str:
         mapping = source.get("column_mapping") or {}
         config = {
+            "parser": 2,
             "mode": source.get("mode", "file"),
             "path": source.get("path"),
             "selected_file": source.get("selected_file", ""),
@@ -267,6 +269,20 @@ class PlanSources:
         with self.lock:
             return self._load(self._state_path(source_id))
 
+    @staticmethod
+    def _pair(row: dict) -> tuple[str, str]:
+        code = str(row.get("order_code") or "").strip().upper()
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if not symbol and row.get("name"):
+            symbol = "NAZWA: " + " ".join(str(row["name"]).upper().split())
+        return code, symbol
+
+    @staticmethod
+    def _version(state: dict) -> str:
+        # Zmiana mapowania może zmienić znaczenie tych samych bajtów.
+        key = [state.get("sha256"), state.get("mapping_used"), state.get("source_path"), 2]
+        return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
     def scan(self, source_id: str) -> dict:
         """Wykonuje tylko PODGLĄD zmian. Nie zatwierdza i nie publikuje planu."""
         with self.lock:
@@ -278,30 +294,43 @@ class PlanSources:
 
         previous = self.get_state(source_id)
         checked_at = datetime.now(timezone.utc).isoformat()
+        def commit(state: dict) -> dict:
+            # Nie trzymaj blokady podczas odczytu sieciowego. Odrzuć wynik,
+            # jeśli równolegle zmieniono ustawienia lub zaakceptowano plan.
+            with self.lock:
+                current = self.get_state(source_id)
+                if source not in self.list_sources() or current != previous:
+                    return {**current, "source_id": source_id}
+                self._write(self._state_path(source_id), state)
+                return {**state, "source_id": source_id}
+
         try:
             src = self._resolved_file(source)
             before = src.stat()
             fingerprint = self._config_fingerprint(source)
             signature = f"{src}:{before.st_size}:{before.st_mtime_ns}:{fingerprint}"
-            if (previous.get("signature") == signature and
+            reusable = (previous.get("parser") == 2 and
+                        Path(previous.get("snapshot_path") or "").is_file())
+            if (reusable and previous.get("signature") == signature and
                     previous.get("status") in {"BEZ ZMIAN", "NOWE ZMIANY", "GOTOWE"}):
                 # Oczekująca zmiana nie znika przy następnym odczycie bez zmian.
                 state = {**previous, "checked_at": checked_at}
-                self._write(self._state_path(source_id), state)
-                return {**state, "source_id": source_id}
+                return commit(state)
             snapshot = safe_snapshot(src, self.root / "snapshots" / source_id)
             after = src.stat()
             if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
                 snapshot.path.unlink(missing_ok=True)
                 raise ValueError("Źródło zmieniło się podczas kopiowania — ponów odczyt.")
-            if previous.get("sha256") == snapshot.sha256:
+            if (reusable and previous.get("sha256") == snapshot.sha256
+                    and previous.get("source_path") == str(src)):
                 snapshot.path.unlink(missing_ok=True)
                 state = {
                     **previous,
                     "signature": signature, "checked_at": checked_at, "error": "",
                 }
-                self._write(self._state_path(source_id), state)
-                return {**state, "source_id": source_id}
+                if state["status"] == "BŁĄD ODCZYTU":
+                    state["status"] = state.pop("last_good_status", "NOWE ZMIANY")
+                return commit(state)
 
             mapping = source.get("column_mapping") or {}
             parsed = (
@@ -314,7 +343,10 @@ class PlanSources:
             old_rows = list(previous.get("rows") or [])
             diff = compare_plan_rows(old_rows, parsed.rows)
             state = {
-                "status": "NOWE ZMIANY" if any(diff.values()) else "GOTOWE",
+                "parser": 2,
+                "status": "NOWE ZMIANY" if (any(diff.values()) or
+                    previous.get("status") == "NOWE ZMIANY" or
+                    previous.get("last_good_status") == "NOWE ZMIANY") else "GOTOWE",
                 "source_name": source["name"],
                 "source_path": str(src),
                 "source_root": source["path"],
@@ -333,22 +365,26 @@ class PlanSources:
                 "error": "",
             }
             # Nie podmieniamy zaakceptowanego planu. Osobne stany chronią każde źródło.
-            self._write(self._state_path(source_id), state)
-            return {**state, "source_id": source_id}
+            return commit(state)
         except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
             # Awaria źródła nie oznacza usunięcia pozycji, a innego źródła nie blokuje.
             state = {
                 **previous, "status": "BŁĄD ODCZYTU", "error": str(exc),
                 "checked_at": checked_at,
             }
-            self._write(self._state_path(source_id), state)
-            return {**state, "source_id": source_id}
+            if previous.get("status") in {"GOTOWE", "BEZ ZMIAN", "NOWE ZMIANY"}:
+                state["last_good_status"] = previous["status"]
+            return commit(state)
 
     def build_combined_preview(self) -> dict:
         """Łączy ostatnie poprawne odczyty dopiero na wyraźne żądanie kierownika.
 
         Nie zatwierdza, nie nadpisuje zleceń i blokuje nieznane/konfliktowe źródła.
         """
+        with self.lock:
+            return self._combined_preview()
+
+    def _combined_preview(self) -> dict:
         active = [src for src in self.list_sources() if src.get("enabled")]
         if not active:
             raise ValueError("Włącz przynajmniej jedno źródło Excel.")
@@ -401,12 +437,10 @@ class PlanSources:
             versions.append({
                 "id": src["id"], "name": src["name"],
                 "sha256": state["sha256"], "checked_at": state["checked_at"],
+                "version": self._version(state),
             })
             for row in state["rows"]:
-                pair = (
-                    str(row.get("order_code") or "").strip().upper(),
-                    str(row.get("symbol") or "").strip().upper(),
-                )
+                pair = self._pair(row)
                 chosen = winners.get(pair)
                 if chosen and chosen != src["id"]:
                     continue
@@ -419,19 +453,47 @@ class PlanSources:
                 rows.append(entry)
         return {"rows": rows, "sources": versions, "row_count": len(rows)}
 
+    def validate_preview(self, snapshot: dict) -> list[dict]:
+        """Porównaj decyzje i wersje tuż przed akceptacją wspólnego planu."""
+        path = Path(snapshot["snapshot_path"]).resolve()
+        if not path.is_relative_to((self.root / "combined_snapshots").resolve()):
+            raise ValueError("Nieprawidłowa ścieżka wspólnego planu.")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != snapshot["sha256"]:
+            raise ValueError("Zmieniono plik podglądu. Przygotuj plan ponownie.")
+        saved = json.loads(raw)
+        current = self.build_combined_preview()
+        def versions(plan):
+            return [(s["id"], s.get("version")) for s in plan["sources"]]
+        if versions(saved) != versions(current) or saved["rows"] != current["rows"]:
+            raise ValueError("Zmieniły się źródła lub wybór partii. Przygotuj plan ponownie.")
+        return saved["sources"]
+
     def acknowledge_accepted_sources(self, versions: list[dict]) -> int:
         """Czyści alert zmian tylko dla wersji naprawdę zaakceptowanych przez kierownika."""
         acknowledged = 0
         with self.lock:
-            valid_ids = {source["id"] for source in self.list_sources()}
+            active = {src["id"]: src for src in self.list_sources() if src["enabled"]}
             for item in versions:
                 if not isinstance(item, dict):
                     continue
                 source_id = str(item.get("id") or "")
-                if source_id not in valid_ids:
+                if source_id not in active:
                     continue
                 state = self.get_state(source_id)
                 if not state.get("sha256") or state["sha256"] != item.get("sha256"):
+                    continue
+                if (state.get("status") == "BŁĄD ODCZYTU"
+                        or item.get("version") != self._version(state)):
+                    continue
+                try:
+                    src = active[source_id]
+                    path = self._resolved_file(src)
+                    stat = path.stat()
+                    signature = f"{path}:{stat.st_size}:{stat.st_mtime_ns}:{self._config_fingerprint(src)}"
+                except (OSError, ValueError):
+                    continue
+                if state.get("signature") != signature:
                     continue
                 state.update(
                     status="BEZ ZMIAN",
@@ -447,7 +509,7 @@ class PlanSources:
     def resolve_conflict(
         self, *, order_code: str, symbol: str,
         chosen_source_id: str = "", keep_all: bool = False,
-        actor: str = "development-user",
+        actor: str = "development-user", expected_versions: dict | None = None,
     ) -> dict:
         """Zapamiętuje świadomy wybór źródła z kontrolą wersji obu Exceli."""
         code = str(order_code or "").strip().upper()
@@ -465,10 +527,9 @@ class PlanSources:
             raise ValueError(
                 "Wybierz albo jedno źródło, albo pozostaw wszystkie osobne partie."
             )
-        signatures = {
-            source_id: str(self.get_state(source_id).get("sha256") or "")
-            for source_id in item["source_ids"]
-        }
+        signatures = item["versions"]
+        if expected_versions is not None and signatures != expected_versions:
+            raise ValueError("Dane zmieniły się podczas wyboru. Sprawdź konflikt ponownie.")
         if not all(signatures.values()):
             raise ValueError("Wymagany poprawny snapshot każdego źródła.")
         key = f"{code}|{symbol}"
@@ -487,13 +548,14 @@ class PlanSources:
     def check_conflicts(self) -> list[dict]:
         """Konflikty między aktywnymi źródłami, wyłącznie informacyjnie."""
         values: dict[tuple[str, str], list[dict]] = {}
+        revisions = {}
         for src in self.list_sources():
             if not src.get("enabled"):
                 continue
             state = self.get_state(src["id"])
+            revisions[src["id"]] = self._version(state)
             for row in state.get("rows", []):
-                code = str(row.get("order_code") or "").strip().upper()
-                symbol = str(row.get("symbol") or "").strip().upper()
+                code, symbol = self._pair(row)
                 if not code or not symbol:
                     continue
                 values.setdefault((code, symbol), []).append(
@@ -514,7 +576,7 @@ class PlanSources:
             }
             decision = decisions.get(f"{code}|{symbol}", {})
             versions = {
-                match["source_id"]: str(self.get_state(match["source_id"]).get("sha256") or "")
+                match["source_id"]: revisions[match["source_id"]]
                 for match in matches
             }
             versions_valid = decision.get("signatures") == versions
@@ -537,6 +599,7 @@ class PlanSources:
                 ),
                 "chosen_source_id": chosen,
                 "keep_all": keep_all,
+                "versions": versions,
                 "source_ids": [m["source_id"] for m in matches],
                 "sources": [m["source"] for m in matches],
                 "details": [

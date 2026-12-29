@@ -357,6 +357,19 @@ def _header_candidate(
                 if normalized in aliases and field not in mapping:
                     mapping[field] = column_index
 
+        # Firmowy układ z pustym nagłówkiem B. Nie zgaduj kolumny
+        # po samej pozycji: sprawdź sąsiednie pola oraz próbkę danych.
+        if (mapping.get("order_code") == 1 and mapping.get("quantity") == 3
+                and mapping.get("shipping") == 4 and len(row) >= 5
+                and not _normalize_header(row[1]) and _normalize_header(row[4]) == "proces"
+                and not {"name", "product", "symbol"}.intersection(mapping)):
+            sample = [r for r in rows[row_no:row_no + 40]
+                      if len(r) >= 3 and _number(r[2]) is not None]
+            if (sample and all(isinstance(r[1], str) and r[1].strip() for r in sample)
+                    and any(_split_product(r[1])[0] or re.search(r"\bRAL\s*\d{4}", r[1], re.I)
+                            for r in sample)):
+                mapping["product"] = 2
+
         score = len(mapping)
         if "quantity" in mapping:
             score += 1
@@ -616,6 +629,13 @@ def read_plan_snapshot(
         quantity = _number(_cell(row, mapping.get("quantity")))
         shipping = _text(_cell(row, mapping.get("shipping")))
         ral = _text(_cell(row, mapping.get("ral")))
+        if "ral" not in mapping and product_text:
+            color = re.search(
+                r"\bRAL\s*(\d{4}[A-Z]{0,3}(?:/\d{4}[A-Z]{0,3})*)$", product_text, re.I
+            )
+            if color:
+                # Zachowaj pełną nazwę i stabilny klucz dotychczasowych importów.
+                ral = color.group(1).upper()
 
         if not any((order_code, symbol, name, quantity is not None, shipping, ral)):
             continue

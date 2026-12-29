@@ -20,6 +20,73 @@ class UiSmokeTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.qt_app = QApplication.instance() or QApplication([])
 
+    def test_planner_and_alert_filters(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = MetalboxStore(Path(folder) / "filters.sqlite")
+            store.seed_development_data()
+            planner = metalbox_app.PlannerPage(lambda: None, store)
+            planner._render_rows([{"shipping": metalbox_app.datetime.now().date().isoformat()},
+                                  {"shipping": ""}], {})
+            planner.shipping_filter.setCurrentIndex(1)
+            self.assertFalse(planner.table.isRowHidden(0))
+            self.assertTrue(planner.table.isRowHidden(1))
+            planner.shipping_filter.setCurrentIndex(3)
+            self.assertTrue(planner.table.isRowHidden(0))
+            self.assertFalse(planner.table.isRowHidden(1))
+            alerts = metalbox_app.AlertsPage(lambda: None, store)
+            for index, key in enumerate(["deadline", "paused"], 1):
+                alerts.alert_filter.setCurrentIndex(index)
+                self.assertEqual(alerts.alert_rows, [r for r in store.list_alerts() if r["kind"] == key])
+
+    def test_reports_database_filters_and_csv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = MetalboxStore(Path(folder) / "reports.sqlite")
+            store.seed_development_data()
+            store.ensure_development_progress_seeded()
+            store.add_department_good_qty("ZL-740", "Zgrzewarki", 3)
+            page = metalbox_app.ReportsPage(lambda: None, store)
+            page.department.setCurrentText("Zgrzewarki")
+            page.kind.setCurrentText("DOBRE")
+            self.assertIn(["Zgrzewarki", "ZL-740", "DOBRE", 3], page.rows)
+            path = Path(folder) / "raport.csv"
+            with patch.object(metalbox_app.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+                page._export()
+            self.assertIn("Zgrzewarki;ZL-740;DOBRE;3", path.read_text(encoding="utf-8-sig"))
+            page.department.setCurrentText("Laser")
+            self.assertFalse(page.rows)
+
+    def test_shipping_counts_units_without_multiplying_items(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = MetalboxStore(Path(folder) / "shipping.sqlite")
+            store.seed_development_data()
+            store.ensure_development_progress_seeded()
+            order = store.get_order("ZL-740")
+            for code in ("P1", "P2"):
+                store.register_transport_unit(unit_code=code, order_item_id=order["items"][0]["id"],
+                                              quantity=1, hall="A", zone="B")
+            page = metalbox_app.ShippingPage(lambda: None, store)
+            page.filter.setCurrentText("Z jednostkami")
+            self.assertEqual(page.table.rowCount(), 1)
+            self.assertEqual(page.table.item(0, 4).text(), "2")
+            self.assertEqual(int(page.table.item(0, 3).text().split("/")[-1]),
+                             sum(r["quantity"] for r in order["items"]))
+
+    def test_tv_rotation_reads_department_and_stops_when_hidden(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = MetalboxStore(Path(folder) / "tv.sqlite")
+            store.seed_development_data()
+            store.ensure_development_progress_seeded()
+            page = metalbox_app.TVPage(lambda: None, store)
+            page.show()
+            page.department.setCurrentText("Zgrzewarki")
+            page._start()
+            self.assertTrue(page.timer.isActive())
+            self.assertEqual(page.table.rowCount(), min(8, len(store.list_department_queue("Zgrzewarki"))))
+            page._advance()
+            self.assertTrue(page.offset or page.department.currentText() != "Zgrzewarki")
+            page.hide()
+            self.assertFalse(page.timer.isActive())
+
     def test_transport_locations_dialog_register_move_and_search(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             store = MetalboxStore(Path(folder) / "locations-ui.sqlite3")
@@ -223,10 +290,13 @@ class UiSmokeTest(unittest.TestCase):
                 self.assertEqual(
                     store.get_plan_acceptance_preview(int(snapshot["id"]))["total_changes"], 2
                 )
-                store.accept_plan_snapshot(int(snapshot["id"]))
-                page._mark_accepted_excel_sources(
-                    str(snapshot["snapshot_path"]), str(snapshot["source_name"])
-                )
+                page._open_approval()
+                approval = page.findChild(metalbox_app.PlanApprovalDialog)
+                with patch.object(metalbox_app.QMessageBox, "question",
+                                  return_value=metalbox_app.QMessageBox.Yes), \
+                     patch.object(metalbox_app.QMessageBox, "information"):
+                    approval._accept_changes()
+                self.assertEqual(len(store.list_accepted_plan_items()), 2)
                 self.assertEqual(
                     page.plan_sources.get_state(first["id"])["status"], "BEZ ZMIAN"
                 )

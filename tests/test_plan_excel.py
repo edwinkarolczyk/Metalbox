@@ -133,6 +133,14 @@ class PlanExcelTests(unittest.TestCase):
             archive.writestr("xl/worksheets/sheet1.xml", shipping_xml)
             archive.writestr("xl/worksheets/sheet2.xml", plan_xml)
 
+    def test_blank_product_heading_requires_matching_layout_and_sample(self):
+        from plan_excel import _header_candidate
+        header = ("Nr zlec.", " ", "Ilość", "Data wysyłki", "Proces")
+        row = (100, "1.2.3 Test – RAL 7001GS/9005DS", 4, "", "")
+        self.assertEqual(_header_candidate([header, row])[1]["product"], 2)
+        for ambiguous in ([header, (1, "Uwagi", 4)], [header[:-1], row]):
+            self.assertNotIn("product", _header_candidate(ambiguous)[1])
+
     def test_parser_finds_plan_sheet_and_real_header_variants(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp) / "realistic-plan.xlsx"

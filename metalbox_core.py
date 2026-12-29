@@ -3181,6 +3181,12 @@ class MetalboxStore:
         now = datetime.now(timezone.utc).isoformat()
 
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            actual = db.execute(
+                "SELECT MAX(source_snapshot_id) FROM accepted_plan_items"
+            ).fetchone()[0]
+            if actual != preview["snapshot_id"]:
+                raise ValueError("Zaakceptowany plan zmienił się. Ponów podgląd publikacji.")
             cursor = db.execute(
                 """
                 INSERT INTO plan_publications(
@@ -5005,6 +5011,48 @@ class MetalboxStore:
                 to_location=loc, actor=actor, now=now, note=status,
             )
         return self.get_transport_unit(code)
+
+    def shipping_overview(self) -> list[dict]:
+        """Gotowość według ostatniej operacji wyrobu, bez pozycji BOM."""
+        with self._connect() as db:
+            rows = db.execute("""
+                WITH items AS (
+                    SELECT i.order_id, i.quantity,
+                        (SELECT COUNT(*) FROM transport_units t
+                         WHERE t.order_item_id=i.id) AS units,
+                        (SELECT MIN(op.good_qty, i.quantity)
+                         FROM operation_progress op WHERE op.order_item_id=i.id
+                         ORDER BY op.sequence_no DESC LIMIT 1) AS ready
+                    FROM order_items i WHERE i.source_kind IN ('', 'PRODUKT')
+                )
+                SELECT o.code, o.client, o.deadline, o.status,
+                    SUM(i.quantity) AS quantity, SUM(COALESCE(i.ready, 0)) AS ready,
+                    SUM(i.units) AS units, SUM(i.ready IS NULL) AS missing
+                FROM orders o JOIN items i ON i.order_id=o.id
+                WHERE o.status <> 'ANULOWANE'
+                GROUP BY o.id ORDER BY o.deadline='', o.deadline, o.code
+            """).fetchall()
+        return [dict(row) for row in rows]
+
+    def production_report(self, start: datetime, end: datetime, department: str = "") -> list[dict]:
+        """Zlicza zgłoszenia na operacjach. Nie przypisuje wyniku całej brygady pojedynczym osobom."""
+        period = tuple(d.astimezone(timezone.utc).isoformat() for d in (start, end))
+        with self._connect() as db:
+            rows = db.execute("""
+                WITH events AS (
+                    SELECT entity_id AS code, json_extract(payload_json, '$.department') AS dept,
+                           'DOBRE' AS kind, json_extract(payload_json, '$.quantity') AS qty
+                    FROM audit_events WHERE action='good_quantity_added'
+                      AND occurred_at>=? AND occurred_at<?
+                    UNION ALL
+                    SELECT o.code, q.department, q.kind, q.quantity
+                    FROM quality_events q JOIN orders o ON o.id=q.order_id
+                    WHERE q.occurred_at>=? AND q.occurred_at<?
+                )
+                SELECT dept, code, kind, SUM(qty) AS quantity FROM events
+                WHERE (?='' OR dept=?) GROUP BY dept, code, kind ORDER BY dept, code, kind
+            """, (*period, *period, department, department)).fetchall()
+        return [dict(row) for row in rows]
 
     def list_department_queue(self, department: str) -> list[dict]:
         with self._connect() as db:

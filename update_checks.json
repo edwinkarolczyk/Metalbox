@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "version": "0.1.30.5",
-  "title": "Kompaktowy pulpit i stabilizacja Planisty Excel",
-  "description": "Poprawiono pustą przestrzeń na pulpicie i przesłanianie produkcji przez panel testów. Panel startuje zwinięty (przycisk Pokaż rozwija testy). Pozostaje odbiór Planisty na dwóch firmowych Excelach.",
+  "version": "0.1.30.6",
+  "title": "Planista i ochrona rozpoczętej pracy",
+  "description": "Sprawdź import planu bez nagłówka produktu, odczyt RAL, powrót źródła po awarii i blokadę nieaktualnego podglądu.",
   "checks": [
     {
       "id": "ui-layout",

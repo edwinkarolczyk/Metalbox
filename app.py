@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import hmac
 import json
@@ -13,7 +14,7 @@ import traceback
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -54,7 +55,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Metalbox"
-APP_VERSION = "0.1.30.5"
+APP_VERSION = "0.1.30.6"
 LOCAL_DATA_ROOT = Path(
     os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
 ) / "Metalbox"
@@ -1102,13 +1103,6 @@ ORDERS = [
     },
 ]
 
-DEPARTMENT_ORDER_PROGRESS = [
-    ("ZL-740", "1.435.135 SC600 RP Sorta", 120, 40, "AKTYWNE"),
-    ("ZL-763", "1.330.50 Elimger", 864, 612, "AKTYWNE"),
-    ("ZL-781", "2.510.240 DELKER", 48, 31, "WSTRZYMANE"),
-    ("ZL-785", "1.380.68 WIST", 50, 50, "GOTOWE"),
-]
-
 PRODUCTS = [
     ("1.435.135", "SC600 RP Sorta", "RAL 7042", "5 operacji", "Aktywny"),
     ("1.330.50", "Elimger", "RAL 3020DS", "5 operacji", "Aktywny"),
@@ -1128,13 +1122,6 @@ QUALITY_ROWS = [
     ("30.09", "ZL-740", "Zgrzewarki", "SC600", "12", "Do poprawki", "Jan Kowalski"),
     ("30.09", "ZL-763", "Malarnia", "Elimger", "5", "Wstrzymane", "Anna Wiśniewska"),
     ("29.09", "ZL-781", "Pakownia", "DELKER", "2", "Złom", "Piotr Nowak"),
-]
-
-SHIPPING_ROWS = [
-    ("08.10.2026", "ZL-763", "Elimger", "864", "6", "Planowany"),
-    ("15.10.2026", "ZL-781", "DELKER", "48", "1", "Planowany"),
-    ("16.10.2026", "ZL-785", "WIST", "50", "1", "Planowany"),
-    ("18.10.2026", "ZL-740", "Sorta", "2400", "18", "Częściowo gotowe"),
 ]
 
 
@@ -4112,9 +4099,11 @@ class PlanColumnMappingDialog(QDialog):
 
 
 class PlanApprovalDialog(QDialog):
-    def __init__(self, store: MetalboxStore, snapshot_id: int, parent=None):
+    def __init__(self, store: MetalboxStore, snapshot_id: int, parent=None, *, sources=None):
         super().__init__(parent)
         self.store = store
+        self.sources = sources
+        self.accepted_sources = []
         self.snapshot_id = int(snapshot_id)
         self.preview = self.store.get_plan_acceptance_preview(self.snapshot_id)
         self.accepted_summary: dict | None = None
@@ -4297,7 +4286,15 @@ class PlanApprovalDialog(QDialog):
             return
 
         try:
+            snapshot = self.preview["snapshot"]
+            if snapshot["source_name"].startswith("WSPÓLNY PLAN: "):
+                if self.sources is None:
+                    raise ValueError("Brak rejestru źródeł. Otwórz ponownie Planistę.")
+                self.accepted_sources = self.sources.validate_preview(snapshot)
             summary = self.store.accept_plan_snapshot(self.snapshot_id)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Wstrzymano akceptację", str(exc))
+            return
         except Exception as exc:
             app_log(f"Błąd akceptacji planu: {exc}", "ERROR")
             QMessageBox.critical(
@@ -5415,7 +5412,7 @@ class PlanSourcesView(QWidget):
                 order_code=item["order_code"],
                 symbol=item["symbol"],
                 chosen_source_id=source_id,
-                keep_all=keep_all,
+                keep_all=keep_all, expected_versions=item["versions"],
             )
         except ValueError as exc:
             QMessageBox.warning(self, "Nie zapisano wyboru", str(exc))
@@ -5485,13 +5482,11 @@ class PlannerPage(PageBase):
 
         controls = QHBoxLayout()
 
-        today_btn = QPushButton("Dzisiaj")
-        today_btn.clicked.connect(lambda: mock_message(self, "Planista — Dzisiaj"))
-        controls.addWidget(today_btn)
-
-        week_btn = QPushButton("Tydzień")
-        week_btn.clicked.connect(lambda: mock_message(self, "Planista — Tydzień"))
-        controls.addWidget(week_btn)
+        self.shipping_filter = QComboBox()
+        self.shipping_filter.addItems(["Wszystkie terminy", "Dzisiaj", "Ten tydzień", "Bez terminu"])
+        self.shipping_filter.setToolTip("Filtr dotyczy tylko tabeli. Akceptacja obejmuje cały plan.")
+        self.shipping_filter.currentIndexChanged.connect(self._filter_shipping)
+        controls.addWidget(self.shipping_filter)
 
         approval_btn = QPushButton("Do akceptacji")
         approval_btn.clicked.connect(self._open_approval)
@@ -5633,7 +5628,7 @@ class PlannerPage(PageBase):
             latest_versions = {
                 item["id"]: item["sha256"] for item in latest_preview["sources"]
             }
-            if original_versions != latest_versions:
+            if original_versions != latest_versions or preview["rows"] != latest_preview["rows"]:
                 raise ValueError(
                     "Źródła zmieniły się podczas decyzji. Sprawdź Excele ponownie."
                 )
@@ -6070,6 +6065,18 @@ class PlannerPage(PageBase):
             previous_rows,
         )
 
+    def _filter_shipping(self, *_):
+        today = datetime.now().date()
+        start = today - timedelta(days=today.weekday())
+        mode = self.shipping_filter.currentIndex()
+        for index in range(self.table.rowCount()):
+            value = self.store._normalize_plan_deadline(self.table.item(index, 4).text())
+            due = datetime.fromisoformat(value).date() if value else None
+            visible = (not mode or (mode == 1 and due == today)
+                       or (mode == 2 and due and start <= due < start + timedelta(days=7))
+                       or (mode == 3 and not due))
+            self.table.setRowHidden(index, not visible)
+
     def _render_rows(self, rows: list[dict], diff: dict) -> None:
         added_keys = {str(row["row_key"]) for row in diff.get("added", [])}
         changed_keys = {
@@ -6107,6 +6114,7 @@ class PlannerPage(PageBase):
                 item = QTableWidgetItem(str(value))
                 self.table.setItem(row_index, column_index, item)
 
+        self._filter_shipping()
         self._set_card_value(self.rows_card, len(rows))
         self._set_card_value(self.added_card, len(diff.get("added", [])))
         self._set_card_value(self.changed_card, len(diff.get("changed", [])))
@@ -6328,30 +6336,21 @@ class PlannerPage(PageBase):
         dialog = PlanApprovalDialog(
             self.store,
             int(snapshot["id"]),
-            self,
+            self, sources=self.plan_sources,
         )
         dialog.accepted.connect(
-            lambda path=str(snapshot["snapshot_path"]),
-                   name=str(snapshot["source_name"]):
-                   self._mark_accepted_excel_sources(path, name)
+            lambda: self._mark_accepted_excel_sources(dialog.accepted_sources)
         )
         self._show_inline_dialog(
             dialog,
             "Planista / Do akceptacji",
         )
 
-    def _mark_accepted_excel_sources(self, path: str, name: str) -> None:
-        if not name.startswith("WSPÓLNY PLAN: "):
+    def _mark_accepted_excel_sources(self, versions: list[dict]) -> None:
+        if not versions:
             return
         try:
-            target = Path(path).resolve()
-            allowed = (MULTI_PLAN_SOURCES_DIR / "combined_snapshots").resolve()
-            if not target.is_relative_to(allowed):
-                raise ValueError("Ścieżka wspólnego snapshotu jest nieprawidłowa.")
-            data = json.loads(target.read_text(encoding="utf-8"))
-            count = self.plan_sources.acknowledge_accepted_sources(
-                data.get("sources") or []
-            )
+            count = self.plan_sources.acknowledge_accepted_sources(versions)
             app_log(f"Akceptacja wspólnego planu: potwierdzono {count} źródeł.")
             self._poll_excel_sources()
         except (OSError, ValueError, TypeError) as exc:
@@ -7571,14 +7570,11 @@ class AlertsPage(PageBase):
         self.alert_rows: list[dict] = []
 
         filters = QHBoxLayout()
-        for text in ("Wszystkie", "Terminy", "Wstrzymane"):
-            btn = QPushButton(text)
-            if text == "Wszystkie":
-                btn.setObjectName("primary")
-            else:
-                btn.setObjectName("secondary")
-            btn.clicked.connect(lambda checked=False, t=text: mock_message(self, f"Alerty — {t}"))
-            filters.addWidget(btn)
+        self.alert_filter = QComboBox()
+        for label, key in [("Wszystkie", ""), ("Terminy", "deadline"), ("Wstrzymane", "paused")]:
+            self.alert_filter.addItem(label, key)
+        self.alert_filter.currentIndexChanged.connect(self.refresh_data)
+        filters.addWidget(self.alert_filter)
         filters.addStretch(1)
         self.root.addLayout(filters)
 
@@ -7604,7 +7600,8 @@ class AlertsPage(PageBase):
         self.refresh_data()
 
     def refresh_data(self) -> None:
-        self.alert_rows = self.store.list_alerts()
+        kind = self.alert_filter.currentData()
+        self.alert_rows = [r for r in self.store.list_alerts() if not kind or r["kind"] == kind]
         self.table.setRowCount(len(self.alert_rows))
 
         severity_counts = {"WYSOKI": 0, "ŚREDNI": 0, "INFO": 0}
@@ -7648,7 +7645,7 @@ class SemiProductsPage(PageBase):
         super().__init__(
             "Półprodukty / bufory",
             go_home,
-            "Kierunek przyszły: element może powstać bez konkretnego ZL i trafić do bufora produktu.",
+            "DEMO • Przykładowe ilości. Ten ekran nie prowadzi ewidencji stanów ani rezerwacji.",
         )
         controls = QHBoxLayout()
         for text in ("Bufor dostępny", "W produkcji", "Zarezerwowane", "Historia ruchów"):
@@ -8325,154 +8322,188 @@ class QualityPage(PageBase):
                 self.rework_table.setItem(row_index, column_index, cell)
 
 
+def fill_table(table, rows):
+    table.setRowCount(len(rows))
+    for index, row in enumerate(rows):
+        table.setRowHeight(index, sp(38))
+        for column, value in enumerate(row):
+            table.setItem(index, column, QTableWidgetItem(str(value)))
+
+
 class ShippingPage(PageBase):
-    def __init__(self, go_home: Callable):
-        super().__init__(
-            "Wysyłki",
-            go_home,
-            "Plan wysyłek, gotowość, palety i transport. Integracja z arkuszem WYSYŁKI jest planowana.",
-        )
-        controls = QHBoxLayout()
-        for text in ("Dzisiaj", "Ten tydzień", "Niekompletne", "Transport", "Palety"):
-            btn = QPushButton(text)
-            if text == "Dzisiaj":
-                btn.setObjectName("primary")
-            btn.clicked.connect(lambda checked=False, t=text: mock_message(self, t))
-            controls.addWidget(btn)
-        controls.addStretch(1)
-        self.root.addLayout(controls)
+    def __init__(self, go_home: Callable, store: MetalboxStore):
+        super().__init__("Wysyłki", go_home,
+            "Gotowość według ostatniej operacji wyrobu. Jednostki to zgłoszone palety i pojemniki. "
+            "Widok nie potwierdza wysłania towaru.")
+        self.store = store
+        self.filter = QComboBox()
+        self.filter.addItems(["Wszystkie", "Dzisiaj", "Ten tydzień", "Niekompletne", "Z jednostkami"])
+        self.filter.currentIndexChanged.connect(self.refresh_data)
+        self.root.addWidget(self.filter, alignment=Qt.AlignLeft)
+        self.summary = QLabel()
+        self.root.addWidget(self.summary)
+        self.table = compact_table(
+            ["Termin", "ZL", "Klient", "Gotowe / plan", "Jednostki", "Stan ZL", "Kontrola"],
+            [], [145, 130, 195, 160, 120, 170, 190], 420)
+        self.root.addWidget(self.table)
 
-        table = compact_table(
-            ["Termin", "ZL", "Klient", "Ilość", "Palety", "Status"],
-            [list(row) for row in SHIPPING_ROWS],
-            [130, 100, 190, 110, 100, 180],
-            280,
-        )
-        self.root.addWidget(table, alignment=Qt.AlignLeft)
-
-        stats = QHBoxLayout()
-        stats.addWidget(card("Gotowe dzisiaj", "1 240", "szt.", 210))
-        stats.addWidget(card("Palety", "18", "zaplanowane", 210))
-        stats.addWidget(card("Niekompletne", "2", "zlecenia", 210))
-        stats.addWidget(card("Najbliższa wysyłka", "08.10", "ZL-763", 230))
-        stats.addStretch(1)
-        self.root.addLayout(stats)
-        self.root.addStretch(1)
+    def refresh_data(self, *_):
+        today = datetime.now().date()
+        start = today - timedelta(days=today.weekday())
+        mode = self.filter.currentText()
+        rows = []
+        for item in self.store.shipping_overview():
+            try:
+                due = datetime.fromisoformat(item["deadline"]).date()
+            except (TypeError, ValueError):
+                due = None
+            if mode == "Dzisiaj" and due != today:
+                continue
+            if mode == "Ten tydzień" and not (due and start <= due < start + timedelta(days=7)):
+                continue
+            complete = not item["missing"] and item["ready"] >= item["quantity"]
+            if mode == "Niekompletne" and complete:
+                continue
+            if mode == "Z jednostkami" and not item["units"]:
+                continue
+            check = "Brak technologii" if item["missing"] else ("Komplet" if complete else "Niekompletne")
+            rows.append([item["deadline"] or "—", item["code"], item["client"],
+                         f'{item["ready"]} / {item["quantity"]}', item["units"], item["status"], check])
+        fill_table(self.table, rows)
+        self.summary.setText(f"Liczba zleceń w widoku: {len(rows)}")
 
 
 class ReportsPage(PageBase):
-    def __init__(self, go_home: Callable):
-        super().__init__("Raporty / akord / statystyki", go_home)
-
+    def __init__(self, go_home: Callable, store: MetalboxStore):
+        super().__init__("Raport wykonania operacji", go_home,
+            "Sztuki liczone na każdej operacji według zgłoszeń. Raport nie nalicza akordu.")
+        self.store = store
+        self.rows = []
         filters = QHBoxLayout()
-        for label, values in [
-            ("Zakres", ["Dzisiaj", "Tydzień", "Miesiąc"]),
-            ("Dział", ["Wszystkie", "Zgrzewarki", "Linia", "Malarnia"]),
-            ("Typ", ["Produkcja", "Akord", "Braki", "Wydajność"]),
+        self.period, self.department, self.kind = QComboBox(), QComboBox(), QComboBox()
+        for box, values in [
+            (self.period, ["Dzisiaj", "Ten tydzień", "Ten miesiąc"]),
+            (self.department, ["Wszystkie", *DEPARTMENTS]),
+            (self.kind, ["Wszystkie", "DOBRE", "BRAK", "POPRAWKA", "ZŁOM"]),
         ]:
-            box = QComboBox()
             box.addItems(values)
-            box.setFixedWidth(sp(150))
-            filters.addWidget(QLabel(label + ":"))
+            box.currentIndexChanged.connect(self.refresh_data)
             filters.addWidget(box)
-        export = QPushButton("Eksport Excel")
-        export.setObjectName("primary")
-        export.clicked.connect(lambda: mock_message(self, "Eksport Excel"))
+        export = QPushButton("Eksport CSV do Excela")
+        export.clicked.connect(self._export)
         filters.addWidget(export)
         filters.addStretch(1)
         self.root.addLayout(filters)
+        self.summary = QLabel()
+        self.root.addWidget(self.summary)
+        self.headers = ["Dział", "ZL", "Zgłoszenie", "Ilość"]
+        self.table = compact_table(self.headers, [], [390, 160, 170, 120], 410)
+        self.root.addWidget(self.table)
 
-        stats = QHBoxLayout()
-        for title, value, note in [
-            ("Dobre sztuki", "2 846", "dzisiaj"),
-            ("Braki", "17", "0,6%"),
-            ("Zgrzewarki", "1 524", "dobre sztuki"),
-            ("Malarnia", "1 980", "pomalowane"),
-        ]:
-            stats.addWidget(card(title, value, note, 210))
-        stats.addStretch(1)
-        self.root.addLayout(stats)
+    def refresh_data(self, *_):
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        start = [today, today - timedelta(days=today.weekday()), today.replace(day=1)][self.period.currentIndex()]
+        dept = self.department.currentText() if self.department.currentIndex() else ""
+        data = self.store.production_report(start, today + timedelta(days=1), dept)
+        self.rows = [[r["dept"], r["code"], r["kind"], r["quantity"]] for r in data
+                     if not self.kind.currentIndex() or self.kind.currentText() == r["kind"]]
+        fill_table(self.table, self.rows)
+        totals = {kind: sum(r[3] for r in self.rows if r[2] == kind)
+                  for kind in sorted({r[2] for r in self.rows})}
+        self.summary.setText("    •    ".join(f"{k}: {v}" for k, v in totals.items()) or "Brak zgłoszeń")
 
-        rows = [
-            ["Jan Kowalski", "Zgrzewarki", "740", "SC600", "212", "1.00", "Brygadzista"],
-            ["Piotr Nowak", "Zgrzewarki", "740", "SC600", "201", "0.95", "Brygadzista"],
-            ["Adam Testowy", "Linia", "763", "Elimger", "188", "1.00", "Brygadzista"],
-            ["Anna Wiśniewska", "Malarnia", "763", "Elimger", "—", "—", "—"],
-        ]
-        table = compact_table(
-            ["Pracownik", "Dział", "ZL", "Produkt", "Dobre szt.", "Współczynnik", "Zatwierdził"],
-            rows,
-            [190, 150, 80, 150, 110, 120, 150],
-            250,
-        )
-        self.root.addWidget(table, alignment=Qt.AlignLeft)
-
-        note = QLabel(
-            "Stawki pieniężne są niewidoczne bez odpowiedniego uprawnienia. "
-            "Raport dla płac może zawierać wykonanie, pracowników, współczynniki, ZL, produkt i zmianę."
-        )
-        note.setMaximumWidth(sp(1100))
-        note.setWordWrap(True)
-        note.setObjectName("hint")
-        self.root.addWidget(note)
-        self.root.addStretch(1)
+    def _export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Zapisz raport", "Raport.csv", "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.writer(stream, delimiter=";")
+                writer.writerow(self.headers)
+                for row in self.rows:
+                    writer.writerow(["'" + str(v) if str(v).lstrip().startswith(("=", "+", "-", "@"))
+                                     else v for v in row])
+        except OSError as exc:
+            QMessageBox.warning(self, "Nie zapisano raportu", str(exc))
 
 
 class TVPage(PageBase):
-    def __init__(self, go_home: Callable):
-        super().__init__("Widok TV / hala", go_home, "Tryb tylko do odczytu.")
-
+    def __init__(self, go_home: Callable, store: MetalboxStore):
+        super().__init__("Widok TV / hala", go_home, "Kolejka operacji działu • tylko do odczytu")
+        self.store = store
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._advance)
+        self.interval, self.department = QComboBox(), QComboBox()
+        self.interval.addItems(["10 s", "20 s", "30 s", "60 s"])
+        self.interval.setCurrentIndex(1)
+        self.interval.currentTextChanged.connect(self._set_interval)
+        self._set_interval(self.interval.currentText())
+        self.department.addItems(DEPARTMENTS)
+        self.department.currentTextChanged.connect(self._reset)
         controls = QHBoxLayout()
-        controls.addWidget(QLabel("Karuzela:"))
-        interval = QComboBox()
-        interval.addItems(["10 s", "20 s", "30 s", "60 s"])
-        interval.setCurrentText("20 s")
-        interval.setFixedWidth(sp(100))
-        controls.addWidget(interval)
-        for text in ("Start", "Pauza", "Wybierz działy", "Pełny ekran TV"):
-            btn = QPushButton(text)
-            if text == "Start":
-                btn.setObjectName("primary")
-            btn.clicked.connect(lambda checked=False, t=text: mock_message(self, t))
-            controls.addWidget(btn)
+        controls.addWidget(self.department)
+        controls.addWidget(self.interval)
+        for label, action in [("Start", self._start), ("Pauza", self.timer.stop),
+                              ("Pełny ekran / powrót", self._toggle_fullscreen)]:
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            controls.addWidget(button)
         controls.addStretch(1)
         self.root.addLayout(controls)
+        self.title = QLabel()
+        self.title.setObjectName("tvTitle")
+        self.root.addWidget(self.title)
+        self.table = compact_table(["ZL", "Produkt", "Operacja", "Dobre / plan", "Status"],
+                                   [], [150, 360, 220, 160, 180], 400)
+        self.root.addWidget(self.table)
+        self.offset = 0
+        self.restore = None
 
-        title = QLabel("PRODUKCJA NA ŻYWO")
-        title.setObjectName("tvTitle")
-        self.root.addWidget(title)
+    def _set_interval(self, text):
+        self.timer.setInterval(int(text.split()[0]) * 1000)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(sp(14))
-        grid.setVerticalSpacing(sp(14))
-        for idx, (code, product, total, done, status) in enumerate(DEPARTMENT_ORDER_PROGRESS):
-            frame = QFrame()
-            frame.setObjectName("tvCard")
-            frame.setFixedWidth(sp(620))
-            layout = QVBoxLayout(frame)
-            label = QLabel(f"{code}  •  {product}")
-            label.setObjectName("tvCardTitle")
-            layout.addWidget(label)
-            bar = QProgressBar()
-            bar.setRange(0, total)
-            bar.setValue(done)
-            bar.setFormat(f"{done} / {total} szt.     %p%")
-            bar.setMinimumHeight(sp(38))
-            layout.addWidget(bar)
-            status_label = QLabel(f"Status: {status}")
-            status_label.setObjectName("statusHintPaused" if status == "WSTRZYMANE" else "statusHint")
-            layout.addWidget(status_label)
-            grid.addWidget(frame, idx // 2, idx % 2)
-        grid.setColumnStretch(2, 1)
-        self.root.addLayout(grid)
+    def _toggle_fullscreen(self):
+        window = self.window()
+        if self.restore is not None:
+            window.setWindowState(self.restore)
+            self.restore = None
+        elif not window.isFullScreen():
+            self.restore = window.windowState()
+            window.showFullScreen()
+        else:
+            window.showNormal()
 
-        line = QHBoxLayout()
-        line.addWidget(card("Wąskie gardło", "Zgrzewarki", "", 260))
-        line.addWidget(card("Malarnia", "RAL 9011", "aktualny kolor", 260))
-        line.addWidget(card("Gotowe do wysyłki", "1 240", "szt. dzisiaj", 260))
-        line.addStretch(1)
-        self.root.addLayout(line)
-        self.root.addStretch(1)
+    def hideEvent(self, event):
+        self.timer.stop()
+        if self.restore is not None:
+            self._toggle_fullscreen()
+        super().hideEvent(event)
+
+    def _start(self):
+        self.refresh_data()
+        self.timer.start()
+
+    def _reset(self, *_):
+        self.offset = 0
+        self.refresh_data()
+
+    def _advance(self):
+        if self.offset + 8 < self.count:
+            self.offset += 8
+            self.refresh_data()
+        else:
+            self.department.setCurrentIndex((self.department.currentIndex() + 1) % self.department.count())
+
+    def refresh_data(self):
+        dept = self.department.currentText()
+        rows = self.store.list_department_queue(dept)
+        self.count = len(rows)
+        if self.offset >= self.count:
+            self.offset = 0
+        self.title.setText(f"{dept}   •   {self.count} operacji   •   {datetime.now():%H:%M:%S}")
+        fill_table(self.table, [[r["code"], f'{r["symbol"]} {r["name"]}', r["operation_name"],
+                                f'{r["good_qty"]} / {r["planned_qty"]}', r["status"]]
+                               for r in rows[self.offset:self.offset + 8]])
 
 
 class SettingsPage(PageBase):
@@ -8574,9 +8605,9 @@ class MainWindow(QMainWindow):
         self.diagnostics_page = DiagnosticsPage(self.go_home, self.config)
         self.employees_page = EmployeesPage(self.go_home, self.store)
         self.quality_page = QualityPage(self.go_home, self.store)
-        self.shipping_page = ShippingPage(self.go_home)
-        self.reports_page = ReportsPage(self.go_home)
-        self.tv_page = TVPage(self.go_home)
+        self.shipping_page = ShippingPage(self.go_home, self.store)
+        self.reports_page = ReportsPage(self.go_home, self.store)
+        self.tv_page = TVPage(self.go_home, self.store)
         self.settings_page = SettingsPage(
             self.config,
             self.go_home,
@@ -8636,6 +8667,18 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._position_dev_exit_button()
         self._position_update_test_panel()
+        if hasattr(self, "department_buttons"):
+            self._layout_departments()
+
+    def _layout_departments(self) -> None:
+        grid = self.grid_wrap.layout()
+        columns = 5 if self.width() >= sp(1450) else 4
+        if columns == getattr(self, "_department_columns", None):
+            return
+        self._department_columns = columns
+        for index, button in enumerate(self.department_buttons.values()):
+            grid.removeWidget(button)
+            grid.addWidget(button, index // columns, index % columns)
 
     def _position_dev_exit_button(self) -> None:
         if self.dev_exit_button is None:
@@ -8652,7 +8695,7 @@ class MainWindow(QMainWindow):
         self.close()
 
     def _restart_inactivity_timer(self) -> None:
-        if self.stack.currentWidget() is self.home:
+        if self.stack.currentWidget() in (self.home, self.tv_page):
             self.inactivity_timer.stop()
         else:
             self.inactivity_timer.start(self.config.inactivity_seconds * 1000)
@@ -9014,20 +9057,15 @@ class MainWindow(QMainWindow):
         grid.setHorizontalSpacing(sp(11))
         grid.setVerticalSpacing(sp(11))
 
-        screen = QApplication.primaryScreen()
-        screen_width = screen.availableGeometry().width() if screen is not None else 1536
-        department_columns = 5 if screen_width >= 1450 else 4
-
         self.department_buttons: dict[str, QPushButton] = {}
-        for idx, department in enumerate(DEPARTMENTS):
+        for department in DEPARTMENTS:
             btn = QPushButton(department)
             btn.setObjectName("departmentButton")
             btn.setFixedSize(sp(270), sp(76))
             btn.clicked.connect(lambda checked=False, d=department: self.open_department(d))
-            grid.addWidget(btn, idx // department_columns, idx % department_columns)
             self.department_buttons[department] = btn
 
-        grid.setColumnStretch(department_columns, 1)
+        self._layout_departments()
         outer.addWidget(self.grid_wrap, alignment=Qt.AlignLeft | Qt.AlignTop)
 
         line = QHBoxLayout()

@@ -55,6 +55,93 @@ class MultiSourceTests(unittest.TestCase):
         self.source_a = self.registry.add_source(name="Excel 1", path=str(self.plan_a))
         self.source_b = self.registry.add_source(name="Excel 2", path=str(self.plan_b))
 
+    def test_returning_file_restores_pending_and_accepted_status(self):
+        sid = self.source_a["id"]
+        self.registry.update_source(self.source_b["id"], enabled=False)
+        original = self.plan_a.read_bytes()
+        self.registry.scan(sid)
+        for expected in ("NOWE ZMIANY", "BEZ ZMIAN"):
+            preview = self.registry.build_combined_preview()
+            self.plan_a.unlink()
+            self.assertEqual(self.registry.scan(sid)["status"], "BŁĄD ODCZYTU")
+            self.assertEqual(self.registry.acknowledge_accepted_sources(preview["sources"]), 0)
+            self.plan_a.write_bytes(original)
+            self.assertEqual(self.registry.scan(sid)["status"], expected)
+            self.registry.acknowledge_accepted_sources(preview["sources"])
+
+    def test_missing_local_snapshot_rebuilt(self):
+        sid = self.source_a["id"]
+        Path(self.registry.scan(sid)["snapshot_path"]).unlink()
+        restored = self.registry.scan(sid)
+        self.assertTrue(Path(restored["snapshot_path"]).is_file())
+        self.assertEqual(restored["status"], "NOWE ZMIANY")
+
+    def test_conflict_for_products_without_symbol(self):
+        for src, path in [(self.source_a, self.plan_a), (self.source_b, self.plan_b)]:
+            make_excel(path, qty=15, symbol="Osłona")
+            self.registry.scan(src["id"])
+        item, = self.registry.check_conflicts()
+        with self.assertRaises(ValueError):
+            self.registry.build_combined_preview()
+        self.registry.resolve_conflict(order_code="740", symbol=item["symbol"],
+                                       chosen_source_id=self.source_a["id"])
+        rows = self.registry.build_combined_preview()["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["symbol"], "")
+
+    def test_decision_rejected_after_change_while_prompt_open(self):
+        for src in (self.source_a, self.source_b):
+            self.registry.scan(src["id"])
+        item, = self.registry.check_conflicts()
+        make_excel(self.plan_a, qty=777)
+        self.registry.scan(self.source_a["id"])
+        with self.assertRaises(ValueError):
+            self.registry.resolve_conflict(order_code="740", symbol=item["symbol"],
+                keep_all=True, expected_versions=item["versions"])
+
+    def test_approval_validates_file_and_selection(self):
+        import hashlib
+        import json
+        for src in (self.source_a, self.source_b):
+            self.registry.scan(src["id"])
+        self.registry.resolve_conflict(order_code="740", symbol="1.435.135", keep_all=True)
+        preview = self.registry.build_combined_preview()
+        path = self.registry.root / "combined_snapshots" / "test.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(preview))
+        snapshot = dict(snapshot_path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(self.registry.validate_preview(snapshot), preview["sources"])
+        self.registry.resolve_conflict(order_code="740", symbol="1.435.135",
+                                       chosen_source_id=self.source_a["id"])
+        with self.assertRaises(ValueError):
+            self.registry.validate_preview(snapshot)
+        path.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Zmieniono plik"):
+            self.registry.validate_preview(snapshot)
+
+    def test_two_excels_to_laser_protect_running_batch(self):
+        from metalbox_core import MetalboxStore
+        db = MetalboxStore(self.root / "pilot.sqlite")
+        symbol = "1.435.135"
+        db.create_product(symbol=symbol, name="Test")
+        db.add_product_operation(symbol, department="Laser", operation_name="Cięcie",
+                                 setup_minutes=1, minutes_per_unit=0.1)
+        make_excel(self.plan_a, qty=65, extra_rows=[(symbol, 25)])
+        for src in (self.source_a, self.source_b):
+            self.registry.scan(src["id"])
+        self.registry.resolve_conflict(order_code="740", symbol=symbol, keep_all=True)
+        rows = self.registry.build_combined_preview()["rows"]
+        snapshot = db.create_plan_snapshot(source_name="Test", snapshot_path="test.json",
+            sha256="test", size_bytes=1, sheet_name="PLAN", header_row=1, rows=rows)
+        db.accept_plan_snapshot(snapshot["id"])
+        db.publish_accepted_department_plan()
+        items = db.get_order("ZL-740")["items"]
+        self.assertEqual(sorted(i["quantity"] for i in items), [25, 65, 70])
+        db.start_production_session("ZL-740", "Laser", ["Test"], order_item_id=items[0]["id"])
+        self.assertEqual(db.get_plan_publication_preview()["eligible_count"], 0)
+        db.publish_accepted_department_plan()
+        self.assertEqual(db.get_order("ZL-740")["items"], items)
+
     def test_folder_with_one_excel_and_exclusions_reads_only_selected_copy(self) -> None:
         folder = self.root / "hala"
         folder.mkdir()

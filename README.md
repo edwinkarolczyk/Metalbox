@@ -4,11 +4,15 @@ Wyspecjalizowany system do zarządzania produkcją Metalbox sp. z o.o.
 
 ## Aktualny stan
 
-**0.1.30.5 — kompaktowy pulpit, Planista wielu źródeł Excel i lokalizacja palet**
+**0.1.30.6 — Planista, wysyłki, raport operacji i widok TV**
+
+[Audyt i kryteria odbioru](AUDYT.md)
+
+Po aktualizacji ponownie sprawdź źródła Excel, rozstrzygnij duplikaty i przygotuj nowy wspólny podgląd. Wysyłki pokazują gotowość zleceń. Raporty umożliwiają filtrowanie zgłoszeń i zapis CSV. Widok TV odczytuje kolejki działów.
 
 Metalbox nie jest już samą makietą UI. W gałęzi Development działa rzeczywisty zapis danych produkcyjnych, pracownicy i obsada, rejestracja pracy oraz jakości, katalog produktów z surowymi podpowiedziami źródłowymi, BOM, kolejność operacji technologicznych i edycja kart produktów z audytem. Aktualny etap przygotowuje dane pod realne zlecenia i pilotaż równoległy z firmowym Excelem.
 
-W 0.1.30.2 pojawił się ekran **Planista → Źródła Excel (2+)**. Pozwala dodać dwa lub więcej plików .xlsx/.xlsm, kontrolować je niezależnie w tle, porównywać tylko z własną historią, zobaczyć konflikty oraz przygotować wspólny snapshot do **osobnej akceptacji kierownika**. Kontrola źródła nie modyfikuje firmowego Excela; otwiera go na czas kopiowania, potem analizuje lokalną kopię. Wspólny snapshot jest blokowany, jeśli któreś ze źródeł nie działa lub zawiera konflikt/duplikat. Wstępne ręczne rozstrzyganie konfliktów po ZL i symbolu produktu działa przez wybór źródła przez kierownika; zapisany wybór wygasa, gdy którykolwiek z dwóch plików się zmieni. Monitorowanie folderów oraz szczegółowe rozdzielanie wielu partii tego samego symbolu nadal pozostają w roadmapie na 0.1.31. Automatyczny skaner nie zatwierdza i nie publikuje zleceń.
+W 0.1.30.2 pojawił się ekran **Planista → Źródła Excel (2+)**. Pozwala dodać dwa lub więcej plików .xlsx/.xlsm, kontrolować je niezależnie w tle, porównywać tylko z własną historią, zobaczyć konflikty oraz przygotować wspólny snapshot do **osobnej akceptacji kierownika**. Kontrola źródła nie modyfikuje firmowego Excela; otwiera go na czas kopiowania, potem analizuje lokalną kopię. Wspólny snapshot jest blokowany, jeśli któreś ze źródeł nie działa lub zawiera konflikt/duplikat. Wstępne ręczne rozstrzyganie konfliktów po ZL i symbolu produktu działa przez wybór źródła przez kierownika; zapisany wybór wygasa, gdy którykolwiek z dwóch plików się zmieni. Obsługę folderów i osobnych partii opisano poniżej. Automatyczny skaner nie zatwierdza i nie publikuje zleceń.
 
 W 0.1.30 uruchomiono kontrolowaną publikację zaakceptowanego planu do kolejek działów z uwzględnieniem zależności BOM. W 0.1.30.1 dodano opcjonalne, ręcznie potwierdzane lokalizacje palet, z powiązaniem na pozycję ZL, wyszukiwaniem, podziałem ilości i historią przekazania między zmianami. Lokalizacja to ostatni potwierdzony stan, a nie automatyczny pomiar położenia; nie blokuje prowadzenia produkcji. Przed użyciem na hali funkcję trzeba potwierdzić testami CI i odbiorem użytkownika.
 
@@ -104,27 +108,6 @@ Wersje Stable są niemutowalne. Przed publikacją kolejnej Stable trzeba zwięks
 
 Domyślnie podczas developmentu używany jest kanał `development` i tryb `ask`.
 
-## UI wydmuszki
+## Zakres pilotażu
 
-Przygotowane obszary:
-
-- pulpit główny,
-- wszystkie działy produkcyjne,
-- Zlecenia,
-- szczegóły ZL,
-- Planista,
-- Produkty i karta produktu,
-- półprodukty / bufory,
-- Pracownicy / role / e-maile,
-- profil / logowanie,
-- Jakość / braki / poprawki,
-- Wysyłki,
-- Raporty / akord,
-- Alerty,
-- TV,
-- Ustawienia,
-- Diagnostyka.
-
-Interfejs skaluje się do ekranu, nie rozciąga tabel na siłę i używa czarno-grafitowego motywu z zielonymi akcentami.
-
-Szczegółowy plan rozwoju znajduje się w [ROADMAP.md](ROADMAP.md).
+Dostępne ekrany mają różny stopień gotowości. Bufory zawierają dane demonstracyjne. Raporty nie naliczają akordu. Szczegóły zawierają [audyt](AUDYT.md) i [plan rozwoju](ROADMAP.md).
