@@ -9872,15 +9872,14 @@ def main() -> int:
         config.test_mode = True
         if DEV_DB_FILE.exists():
             import sqlite3
+            from contextlib import closing
             backup = DEV_DATA_DIR / "before-0.1.31.0.sqlite3"
             if not backup.exists():
                 temp = backup.with_suffix(".tmp-" + secrets.token_hex(6))
-                with sqlite3.connect(DEV_DB_FILE) as src, sqlite3.connect(temp) as dst:
+                with closing(sqlite3.connect(DEV_DB_FILE)) as src, closing(sqlite3.connect(temp)) as dst:
                     src.backup(dst)
                     if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise RuntimeError("Nie można potwierdzić kopii bazy.")
-                dst.close()
-                src.close()
                 os.replace(temp, backup)
         store = MetalboxStore(DEV_DB_FILE)
         seeded = store.seed_development_data()

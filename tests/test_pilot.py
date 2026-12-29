@@ -71,6 +71,7 @@ class PilotTests(unittest.TestCase):
     def test_backup(self):
         copy=MetalboxStore(backup(self.root/"pilot.sqlite"))
         self.assertEqual(copy.get_order("ZL-900"),self.order)
+        copy.db_path.rename(self.root / "restored.sqlite")
 
     def test_worker_scope(self):
         worker=dict(name="Operator",role="PRACOWNIK",department="Laser")

@@ -1,5 +1,6 @@
 """Serwer pilotażowy LAN. Uruchom python metalbox_server.py --help."""
 import argparse
+from contextlib import closing
 import hashlib
 import inspect
 import ipaddress
@@ -99,7 +100,7 @@ def account(root, name, role, department):
         raise ValueError("Wpisz nazwę i przypisz dział pracownikowi.")
     key=secrets.token_urlsafe(32)
     digest=hashlib.sha256(key.encode()).hexdigest()
-    with sqlite3.connect(root/"accounts.sqlite") as db:
+    with closing(sqlite3.connect(root/"accounts.sqlite")) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS accounts(name TEXT PRIMARY KEY, digest TEXT, role TEXT, department TEXT)")
         db.execute("INSERT OR REPLACE INTO accounts VALUES(?,?,?,?)",(name,digest,role,department))
     return key
@@ -125,7 +126,7 @@ def serve(root, host, port=PORT):
                 if self.path!="/pilot":
                     return self.reply(404,error="Nieznana ścieżka.")
                 digest=hashlib.sha256(self.headers.get("Authorization","").removeprefix("Bearer ").encode()).hexdigest()
-                with sqlite3.connect(root/"accounts.sqlite") as db:
+                with closing(sqlite3.connect(root/"accounts.sqlite")) as db, db:
                     db.row_factory=sqlite3.Row
                     row=db.execute("SELECT name,role,department FROM accounts WHERE digest=?",(digest,)).fetchone()
                 if not row:
@@ -154,7 +155,7 @@ def backup(path):
     if not path.is_file():
         raise ValueError("Baza nie istnieje.")
     dest = path.with_name(path.stem+datetime.now().strftime("-%Y%m%d-%H%M%S-%f.sqlite"))
-    with sqlite3.connect(path) as source, sqlite3.connect(dest) as target:
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(dest)) as target:
         source.backup(target)
         if target.execute("PRAGMA integrity_check").fetchone()[0]!="ok":
             raise ValueError("Niepoprawna kopia.")
@@ -182,5 +183,5 @@ if __name__=="__main__":
     elif a.command=="backup":
         print(backup(a.root/"pilot.sqlite"))
     elif a.command=="revoke":
-        with sqlite3.connect(a.root/"accounts.sqlite") as db:
+        with closing(sqlite3.connect(a.root/"accounts.sqlite")) as db, db:
             db.execute("DELETE FROM accounts WHERE name=?",(a.name,))
