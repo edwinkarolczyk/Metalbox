@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import csv as _bundle_csv
+import ssl as _bundle_ssl
+import http.client as _bundle_http
 import base64 as _bundle_base64
 import dataclasses as _bundle_dataclasses
 import fnmatch as _bundle_fnmatch
@@ -27,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import Tk, messagebox, ttk
 
-DEV_RUNNER_VERSION = "1.3.5"
+DEV_RUNNER_VERSION = "1.3.6"
 REPO = "edwinkarolczyk/Metalbox"
 BRANCH = "main"
 API_BASE = f"https://api.github.com/repos/{REPO}"

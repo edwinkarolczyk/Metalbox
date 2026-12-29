@@ -4,11 +4,11 @@ Wyspecjalizowany system do zarządzania produkcją Metalbox sp. z o.o.
 
 ## Aktualny stan
 
-**0.1.30.6 — Planista, wysyłki, raport operacji i widok TV**
+**0.1.31.0 • wersja pilotażowa**
 
-[Audyt i kryteria odbioru](AUDYT.md)
+[Instrukcja testów lokalnych i LAN](TESTY.md) • [MetalboxDev.exe](https://github.com/edwinkarolczyk/Metalbox/releases/download/dev-runner/MetalboxDev.exe)
 
-Po aktualizacji ponownie sprawdź źródła Excel, rozstrzygnij duplikaty i przygotuj nowy wspólny podgląd. Wysyłki pokazują gotowość zleceń. Raporty umożliwiają filtrowanie zgłoszeń i zapis CSV. Widok TV odczytuje kolejki działów.
+Po aktualizacji ponownie sprawdź źródła Excel, rozstrzygnij duplikaty i przygotuj nowy wspólny podgląd. Akord jest ręczny. Wydania, bufory, zgłoszenia i rozliczenia zapisują się w bazie.
 
 Metalbox nie jest już samą makietą UI. W gałęzi Development działa rzeczywisty zapis danych produkcyjnych, pracownicy i obsada, rejestracja pracy oraz jakości, katalog produktów z surowymi podpowiedziami źródłowymi, BOM, kolejność operacji technologicznych i edycja kart produktów z audytem. Aktualny etap przygotowuje dane pod realne zlecenia i pilotaż równoległy z firmowym Excelem.
 
@@ -82,7 +82,7 @@ Konfiguracja IP, nazwa stanowiska i inne lokalne ustawienia pozostają poza plik
 
 Domyślny podczas obecnego rozwoju.
 
-Każdy zaakceptowany push do `main` buduje aktualny program i publikuje stały GitHub Release:
+MetalboxDev pobiera kod z gałęzi `main` przy starcie. Osobny kanał starszego Launchera nosi nazwę
 
 ```text
 development
@@ -110,4 +110,4 @@ Domyślnie podczas developmentu używany jest kanał `development` i tryb `ask`.
 
 ## Zakres pilotażu
 
-Dostępne ekrany mają różny stopień gotowości. Bufory zawierają dane demonstracyjne. Raporty nie naliczają akordu. Szczegóły zawierają [audyt](AUDYT.md) i [plan rozwoju](ROADMAP.md).
+Zobacz [testy i ograniczenia wersji](TESTY.md), [audyt przed zmianami](AUDYT.md) i [plan rozwoju](ROADMAP.md).

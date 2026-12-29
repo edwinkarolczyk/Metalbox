@@ -709,3 +709,20 @@ def compare_plan_rows(previous_rows: Iterable[dict], current_rows: Iterable[dict
             key=lambda row: int(row["after"].get("row_no", 0)),
         ),
     }
+
+
+def shipping_reference(snapshot: Path) -> list[list]:
+    """Podgląd arkusza wysyłek z kopii. Nagłówki grup zawierają datę."""
+    rows = _sheet_rows_manual(snapshot, "WYSYŁKI")
+    result = []
+    date = ""
+    for row in rows:
+        first = _text(_cell(row,1))
+        if first.upper().startswith(("WYSYŁKA","WYSYLKA")):
+            match = re.search(r"\d{1,2}\.\d{1,2}\.\d{4}",first)
+            date = match.group() if match else ""
+        elif date and first and _number(_cell(row,3)) is not None:
+            result.append([date,first,_text(_cell(row,2)),_text(_cell(row,3)),_text(_cell(row,4))])
+    if not result:
+        raise ValueError("Nie rozpoznano dat i pozycji w arkuszu WYSYŁKI.")
+    return result

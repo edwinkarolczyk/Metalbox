@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "version": "0.1.30.6",
-  "title": "Planista i ochrona rozpoczętej pracy",
-  "description": "Sprawdź import planu bez nagłówka produktu, odczyt RAL, powrót źródła po awarii i blokadę nieaktualnego podglądu.",
+  "version": "0.1.31.0",
+  "title": "Pilotaż • bufory, wydania, akord i serwer LAN",
+  "description": "Testuj lokalnie na danych próbnych. LAN jest opcjonalny. Sprawdź Planistę, palety i pracę na hali.",
   "checks": [
     {
       "id": "ui-layout",
@@ -32,6 +32,31 @@
     {
       "id": "regression",
       "text": "6. Sprawdź dział Zgrzewarki oraz Laser, pracę i postęp ZL po aktualizacji. Wszelkie problemy wpisz jako uwagę.",
+      "trigger": ""
+    },
+    {
+      "id": "pilot-7",
+      "text": "7. Przyjmij 100 szt., zarezerwuj 40, zużyj 15 i zwolnij 25. Powinno zostać 85 wolnych sztuk.",
+      "trigger": ""
+    },
+    {
+      "id": "pilot-8",
+      "text": "8. Zgłoś problem z działu i zamknij w Alertach.",
+      "trigger": ""
+    },
+    {
+      "id": "pilot-9",
+      "text": "9. Rozdziel dobre sztuki w Raporty → Akord i sprawdź anulowanie wpisu.",
+      "trigger": ""
+    },
+    {
+      "id": "pilot-10",
+      "text": "10. Sprawdź częściowe wydanie i odrzucenie ponownego WZ na tej samej pozycji.",
+      "trigger": ""
+    },
+    {
+      "id": "pilot-11",
+      "text": "11. Sprawdź odświeżanie TV i eksport CSV.",
       "trigger": ""
     }
   ]

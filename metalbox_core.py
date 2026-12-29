@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 19
+from pilot import Pilot, SCHEMA
+
+SCHEMA_VERSION = 20
 DEFAULT_ROUTE = ("Laser", "Giętarki", "Zgrzewarki", "Malarnia", "Pakownia")
 QUALITY_REASON_CODES = (
     "NIEZGODNY_WYMIAR",
@@ -23,7 +25,7 @@ QUALITY_REASON_CODES = (
 )
 
 
-class MetalboxStore:
+class MetalboxStore(Pilot):
     """Warstwa danych Development. Ten sam kontrakt będzie później obsługiwał Metalbox Server."""
 
     def __init__(self, db_path: Path):
@@ -582,6 +584,7 @@ class MetalboxStore:
                 "ON session_workers(employee_id, left_at)"
             )
 
+            db.executescript(SCHEMA)
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
             integrity = str(db.execute("PRAGMA quick_check").fetchone()[0])
@@ -1702,7 +1705,9 @@ class MetalboxStore:
                 """,
                 (int(snapshot_id),),
             ).fetchall()
-        return [dict(row) for row in rows]
+            result = [dict(row) for row in rows]
+            self._apply_links(db, snapshot_id, result)
+        return result
 
     def list_accepted_plan_items(self) -> list[dict]:
         with self._connect() as db:
@@ -1772,6 +1777,7 @@ class MetalboxStore:
                     (int(snapshot_id),),
                 ).fetchall()
             ]
+            self._apply_links(db, snapshot_id, current_rows)
             accepted_rows = [
                 dict(row)
                 for row in db.execute(
@@ -1884,6 +1890,7 @@ class MetalboxStore:
                     (int(snapshot_id),),
                 ).fetchall()
             ]
+            self._apply_links(db, snapshot_id, rows)
             products = {
                 str(row["symbol"]).strip().casefold(): dict(row)
                 for row in db.execute(
@@ -2796,6 +2803,8 @@ class MetalboxStore:
             """
             SELECT
                 CASE
+                    WHEN EXISTS(SELECT 1 FROM floor_issues WHERE item_id=?) THEN 1
+                    WHEN EXISTS(SELECT 1 FROM deliveries WHERE item_id=?) THEN 1
                     WHEN EXISTS(
                         SELECT 1
                         FROM production_sessions s
@@ -2816,7 +2825,7 @@ class MetalboxStore:
                     ELSE 0
                 END AS active
             """,
-            (int(order_item_id), int(order_item_id)),
+            (int(order_item_id),) * 4,
         ).fetchone()
         return bool(int(row["active"])) if row is not None else False
 
@@ -4310,6 +4319,12 @@ class MetalboxStore:
                 raise ValueError(f"Nie znaleziono zlecenia {original_code}.")
             order_id = int(order["id"])
 
+            if db.execute("SELECT 1 FROM floor_issues f JOIN order_items i ON i.id=f.item_id WHERE i.order_id=?",
+                          (order_id,)).fetchone():
+                raise ValueError("Zlecenie ma historię zgłoszeń. Edycja zablokowana.")
+            if db.execute("SELECT 1 FROM deliveries d JOIN order_items i ON i.id=d.item_id WHERE i.order_id=?",
+                          (order_id,)).fetchone():
+                raise ValueError("Zlecenie ma zarejestrowane wydania. Edycja zablokowana.")
             if payload["code"] != original_code:
                 collision = db.execute(
                     "SELECT 1 FROM orders WHERE code = ?",
@@ -5018,6 +5033,7 @@ class MetalboxStore:
             rows = db.execute("""
                 WITH items AS (
                     SELECT i.order_id, i.quantity,
+                        (SELECT COALESCE(SUM(qty),0) FROM deliveries WHERE item_id=i.id) AS shipped,
                         (SELECT COUNT(*) FROM transport_units t
                          WHERE t.order_item_id=i.id) AS units,
                         (SELECT MIN(op.good_qty, i.quantity)
@@ -5027,7 +5043,7 @@ class MetalboxStore:
                 )
                 SELECT o.code, o.client, o.deadline, o.status,
                     SUM(i.quantity) AS quantity, SUM(COALESCE(i.ready, 0)) AS ready,
-                    SUM(i.units) AS units, SUM(i.ready IS NULL) AS missing
+                    SUM(i.units) AS units, SUM(i.shipped) AS shipped, SUM(i.ready IS NULL) AS missing
                 FROM orders o JOIN items i ON i.order_id=o.id
                 WHERE o.status <> 'ANULOWANE'
                 GROUP BY o.id ORDER BY o.deadline='', o.deadline, o.code
@@ -6889,6 +6905,13 @@ class MetalboxStore:
                 }
             )
 
+        with self._connect() as db:
+            for r in db.execute("""SELECT f.id, o.code, i.position_no, f.department, f.message, f.actor
+                    FROM floor_issues f JOIN order_items i ON i.id=f.item_id JOIN orders o ON o.id=i.order_id
+                    WHERE f.resolved_at IS NULL ORDER BY f.id DESC"""):
+                alerts.append(dict(severity="WYSOKI", code=r["code"], area=r["department"],
+                    message=f'Poz. {r["position_no"]} • {r["message"]}', owner=r["actor"],
+                    kind="problem",issue_id=r["id"]))
         return alerts
 
     def dashboard_alert_count(self) -> int:

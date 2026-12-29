@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Metalbox"
-APP_VERSION = "0.1.30.6"
+APP_VERSION = "0.1.31.0"
 LOCAL_DATA_ROOT = Path(
     os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
 ) / "Metalbox"
@@ -1218,6 +1218,7 @@ class ClientConfig:
     inactivity_seconds: int = 90
     configured: bool = False
     test_mode: bool = False
+    lan: bool = False
 
     @classmethod
     def load(cls) -> "ClientConfig":
@@ -1236,6 +1237,7 @@ class ClientConfig:
                 inactivity_seconds=int(data.get("inactivity_seconds", 90)),
                 configured=bool(data.get("configured", False)),
                 test_mode=bool(data.get("test_mode", False)),
+                lan=bool(data.get("lan", False)),
             )
         except (OSError, ValueError, TypeError):
             return cls()
@@ -1249,6 +1251,7 @@ class ClientConfig:
                     "inactivity_seconds": self.inactivity_seconds,
                     "configured": True,
                     "test_mode": self.test_mode,
+                    "lan": self.lan,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1414,12 +1417,13 @@ class ConnectionDialog(QDialog):
         self.setModal(True)
         self.setFixedWidth(sp(590))
         self.use_test_mode = False
+        self.remote = None
 
         self.ip_edit = QLineEdit(config.server_ip)
         self.ip_edit.setPlaceholderText("np. 192.168.1.20")
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.Password)
-        self.password_edit.setPlaceholderText("Hasło techniczne do serwera")
+        self.password_edit.setPlaceholderText("Klucz konta LAN")
         self.station_edit = QLineEdit(config.station_name)
         self.timeout_spin = QSpinBox()
         self.timeout_spin.setRange(30, 1800)
@@ -1430,13 +1434,14 @@ class ConnectionDialog(QDialog):
         form.setHorizontalSpacing(sp(18))
         form.setVerticalSpacing(sp(12))
         form.addRow("IP / nazwa serwera:", self.ip_edit)
-        form.addRow("Hasło techniczne:", self.password_edit)
+        form.addRow("Klucz konta LAN:", self.password_edit)
         form.addRow("Nazwa stanowiska:", self.station_edit)
         form.addRow("Powrót po bezczynności:", self.timeout_spin)
 
         note = QLabel(
-            "Połączenie techniczne identyfikuje stanowisko. Zapis danych docelowo będzie "
-            "wymagał indywidualnej identyfikacji użytkownika przez PIN, QR lub RFID."
+            "Tryb testowy korzysta z lokalnej bazy Development. Do LAN potrzebny jest klucz "
+            "konta oraz plik server.crt z serwera w %LOCALAPPDATA%\\Metalbox\\config. "
+            "Klucz nie jest zapisywany na dysku."
         )
         note.setWordWrap(True)
         note.setObjectName("hint")
@@ -1446,7 +1451,7 @@ class ConnectionDialog(QDialog):
         test_mode = QPushButton("Tryb testowy")
         test_mode.setObjectName("ghostGreen")
         test_mode.clicked.connect(self._accept_test_mode)
-        save = QPushButton("Zapisz i uruchom")
+        save = QPushButton("Połącz LAN")
         save.setObjectName("primary")
         save.clicked.connect(self._accept)
 
@@ -1470,18 +1475,24 @@ class ConnectionDialog(QDialog):
             QMessageBox.warning(self, "Brak IP", "Wpisz IP lub nazwę serwera.")
             return False
         if not self.password_edit.text():
-            QMessageBox.warning(self, "Brak hasła", "Wpisz hasło techniczne.")
+            QMessageBox.warning(self, "Brak hasła", "Wpisz klucz konta.")
             return False
         return True
 
-    def _test_connection(self) -> None:
-        if self._validate():
-            QMessageBox.information(
-                self,
-                "Test połączenia",
-                "Konfiguracja wygląda poprawnie.\n\n"
-                "Metalbox Server nie jest jeszcze podłączony w tym etapie Development.",
-            )
+    def _connect_server(self):
+        if not self._validate():
+            return None
+        try:
+            from lan_client import RemoteStore
+            return RemoteStore(self.ip_edit.text(), self.password_edit.text(), CONFIG_DIR / "server.crt")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Brak połączenia LAN", str(exc))
+            return None
+
+    def _test_connection(self):
+        result = self._connect_server()
+        if result:
+            QMessageBox.information(self, "Połączono", result.identity["name"] + " • " + result.identity["role"])
 
     def _accept_test_mode(self) -> None:
         self.use_test_mode = True
@@ -1492,7 +1503,8 @@ class ConnectionDialog(QDialog):
 
     def _accept(self) -> None:
         self.use_test_mode = False
-        if self._validate():
+        self.remote = self._connect_server()
+        if self.remote is not None:
             self.accept()
 
 
@@ -2514,17 +2526,18 @@ class DepartmentPage(PageBase):
 
         controls = QHBoxLayout()
         controls.setSpacing(sp(8))
+        self.status_filter = ""
         for text in ("Aktywne", "Kolejka", "Wstrzymane", "Zakończone"):
             btn = QPushButton(text)
             btn.setFixedHeight(sp(36))
             if text == "Aktywne":
                 btn.setObjectName("primary")
-            btn.clicked.connect(lambda checked=False, t=text: mock_message(self, t))
+            btn.clicked.connect(lambda checked=False, t=text: self.filter_queue(t))
             controls.addWidget(btn)
         if department == "Laser":
-            future = QPushButton("Półprodukty na zapas — przyszłość")
+            future = QPushButton("Półprodukty na zapas")
             future.setObjectName("ghostGreen")
-            future.clicked.connect(lambda: mock_message(self, "Półprodukty na zapas"))
+            future.clicked.connect(lambda: self.window().open_page(self.window().semiproducts_page))
             controls.addWidget(future)
         find_location = QPushButton("Gdzie jest materiał?")
         find_location.setObjectName("ghostGreen")
@@ -2555,7 +2568,7 @@ class DepartmentPage(PageBase):
             "Laser": (
                 "Laser / półprodukty",
                 "Kolejka pokazuje teraz każdą pozycję produktu osobno.",
-                "Planowane: produkcja półproduktów również bez konkretnego ZL.",
+                "Przyjęcie zapasu jest dostępne w buforach kierownika.",
             ),
             "Zgrzewarki": (
                 "Obsada i akord",
@@ -2801,11 +2814,11 @@ class DepartmentPage(PageBase):
                 )
             elif text == "Problem":
                 btn.clicked.connect(
-                    lambda: mock_message(self, "Problem produkcyjny")
+                    lambda checked=False, i=item_id: self._issue(i)
                 )
             else:
                 btn.clicked.connect(
-                    lambda: mock_message(self, "Szczegóły pozycji ZL")
+                    lambda checked=False, z=code: self.window().open_order(z)
                 )
 
             bottom.addWidget(btn)
@@ -2823,8 +2836,23 @@ class DepartmentPage(PageBase):
         )
         dialog.exec()
 
+    def _issue(self, item_id):
+        message, ok = QInputDialog.getText(self, "Problem produkcyjny", "Opis dla kierownika")
+        if ok:
+            try:
+                self.store.report_issue(item_id, self.department, message)
+                QMessageBox.information(self, "Zgłoszono", "Problem zapisany w Alertach.")
+            except ValueError as exc:
+                QMessageBox.warning(self, "Nie zapisano", str(exc))
+
+    def filter_queue(self, label):
+        self.status_filter = {"Aktywne":"AKTYWNE", "Wstrzymane":"WSTRZYMANE", "Zakończone":"GOTOWE"}.get(label,"")
+        self.refresh_data()
+
     def refresh_data(self) -> None:
         self.queue_rows = self.store.list_department_queue(self.department)
+        if self.status_filter:
+            self.queue_rows = [r for r in self.queue_rows if r["status"] == self.status_filter]
         summary = self.store.department_summary(self.department)
 
         for key in ("active", "waiting", "paused"):
@@ -3112,7 +3140,7 @@ class OrderEditorDialog(QDialog):
         self.item_rows: list[dict] = []
         self.order = self.store.get_order(order_code) if order_code else None
         self.item_edit_states = (
-            self.store.get_order_item_edit_states(order_code)
+            {int(k):v for k,v in self.store.get_order_item_edit_states(order_code).items()}
             if order_code
             else {}
         )
@@ -5547,6 +5575,8 @@ class PlannerPage(PageBase):
             [120, 180, 310, 90, 140, 100, 150],
             330,
         )
+        self.table.setToolTip("Dwuklik na pozycji bez symbolu • przypisz produkt z katalogu do tej partii")
+        self.table.cellDoubleClicked.connect(self._link_product)
         main_layout.addWidget(self.table, alignment=Qt.AlignLeft)
 
         lower = QHBoxLayout()
@@ -5826,6 +5856,8 @@ class PlannerPage(PageBase):
         return f"{number:.3f}".rstrip("0").rstrip(".")
 
     def _load_latest_snapshot(self) -> None:
+        if (getattr(self.store,"identity",{}) or {}).get("role")=="PRACOWNIK":
+            return
         snapshot = self.store.get_latest_plan_snapshot()
         if snapshot is None:
             self.table.setRowCount(0)
@@ -6065,6 +6097,22 @@ class PlannerPage(PageBase):
             previous_rows,
         )
 
+    def _link_product(self, index, _column):
+        row = self.display_rows[index]
+        if not self.current_snapshot or (row.get("symbol") and not row.get("linked")):
+            return
+        products = self.store.list_products()
+        labels = ["Bez przypisania"] + [f'{p["symbol"]} • {p["name"]}' for p in products]
+        choice, ok = QInputDialog.getItem(self, "Dopasuj tę partię", str(row.get("name","")), labels, 0, False)
+        if not ok:
+            return
+        symbol = products[labels.index(choice)-1]["symbol"] if choice != labels[0] else ""
+        try:
+            self.store.link_plan_product(self.current_snapshot["id"],row["row_key"],symbol)
+            self._load_latest_snapshot()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Dopasowanie", str(exc))
+
     def _filter_shipping(self, *_):
         today = datetime.now().date()
         start = today - timedelta(days=today.weekday())
@@ -6098,6 +6146,7 @@ class PlannerPage(PageBase):
         for row in removed_rows:
             display_rows.append((row, "USUNIĘTY"))
 
+        self.display_rows = [r for r, _ in display_rows]
         self.table.setRowCount(len(display_rows))
         for row_index, (row, state) in enumerate(display_rows):
             values = [
@@ -6676,7 +6725,7 @@ class ProductsPage(PageBase):
         controls.addWidget(new_btn)
 
         import_btn = QPushButton("Import katalogów 2014–2016")
-        import_btn.clicked.connect(lambda: mock_message(self, "Import katalogów 2014–2016"))
+        import_btn.clicked.connect(self._import_hints)
         controls.addWidget(import_btn)
 
         self.verify_btn = QPushButton("Do weryfikacji")
@@ -6684,7 +6733,9 @@ class ProductsPage(PageBase):
         controls.addWidget(self.verify_btn)
 
         semi_btn = QPushButton("Półprodukty")
-        semi_btn.clicked.connect(lambda: mock_message(self, "Półprodukty"))
+        self.semi_btn = semi_btn
+        semi_btn.setCheckable(True)
+        semi_btn.clicked.connect(self._refresh_table)
         controls.addWidget(semi_btn)
         controls.addStretch(1)
         self.root.addLayout(controls)
@@ -6739,8 +6790,26 @@ class ProductsPage(PageBase):
         self.root.addStretch(1)
         self._refresh_table()
 
+    def _import_hints(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Lista nazw folderów", "", "Tekst (*.txt)")
+        if not path:
+            return
+        try:
+            data = Path(path).read_bytes()
+            try:
+                lines = data.decode("utf-8-sig").splitlines()
+            except UnicodeDecodeError:
+                lines = data.decode("cp1250").splitlines()
+            if QMessageBox.question(self, "Surowe podpowiedzi",
+                f"Wczytać {len(lines)} wierszy do weryfikacji bez tworzenia produktów?") == QMessageBox.Yes:
+                self.store.import_product_hints(lines, source=Path(path).name)
+                self._refresh_table()
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self,"Nie zaimportowano",str(exc))
+
     def _refresh_table(self, *_args) -> None:
         rows = self.store.list_products(
+            kind="PÓŁPRODUKT" if self.semi_btn.isChecked() else "",
             search=self.search.text().strip(),
             status="DO WERYFIKACJI" if self.verify_only else "",
         )
@@ -7571,10 +7640,13 @@ class AlertsPage(PageBase):
 
         filters = QHBoxLayout()
         self.alert_filter = QComboBox()
-        for label, key in [("Wszystkie", ""), ("Terminy", "deadline"), ("Wstrzymane", "paused")]:
+        for label, key in [("Wszystkie", ""), ("Terminy", "deadline"), ("Wstrzymane", "paused"), ("Problemy", "problem")]:
             self.alert_filter.addItem(label, key)
         self.alert_filter.currentIndexChanged.connect(self.refresh_data)
         filters.addWidget(self.alert_filter)
+        resolve = QPushButton("Zamknij zgłoszenie")
+        resolve.clicked.connect(self._resolve)
+        filters.addWidget(resolve)
         filters.addStretch(1)
         self.root.addLayout(filters)
 
@@ -7598,6 +7670,14 @@ class AlertsPage(PageBase):
         self.root.addStretch(1)
 
         self.refresh_data()
+
+    def _resolve(self):
+        if not self.table.selectedItems():
+            return
+        alert = self.alert_rows[self.table.currentRow()]
+        if alert["kind"] == "problem":
+            confirmed_action(self, "Zamknąć zgłoszenie? " + alert["message"],
+                             lambda: self.store.resolve_issue(alert["issue_id"]))
 
     def refresh_data(self) -> None:
         kind = self.alert_filter.currentData()
@@ -7640,50 +7720,143 @@ class AlertsPage(PageBase):
                 label.setText(value)
 
 
+def confirmed_action(page, text, action):
+    if QMessageBox.question(page, "Potwierdzenie", text, QMessageBox.Yes | QMessageBox.No,
+                            QMessageBox.No) != QMessageBox.Yes:
+        return
+    try:
+        action()
+    except ValueError as exc:
+        QMessageBox.warning(page, "Nie zapisano", str(exc))
+    page.refresh_data()
+
+
+def action_row(page, fields, label, action):
+    layout = QHBoxLayout()
+    for title, field in fields:
+        layout.addWidget(QLabel(title))
+        layout.addWidget(field)
+    button = QPushButton(label)
+    button.setObjectName("primary")
+    button.clicked.connect(action)
+    layout.addWidget(button)
+    layout.addStretch()
+    page.root.addLayout(layout)
+
+
+def quantity_input():
+    box = QSpinBox()
+    box.setRange(1, 10000000)
+    return box
+
+
 class SemiProductsPage(PageBase):
-    def __init__(self, go_home: Callable):
-        super().__init__(
-            "Półprodukty / bufory",
-            go_home,
-            "DEMO • Przykładowe ilości. Ten ekran nie prowadzi ewidencji stanów ani rezerwacji.",
-        )
-        controls = QHBoxLayout()
-        for text in ("Bufor dostępny", "W produkcji", "Zarezerwowane", "Historia ruchów"):
-            btn = QPushButton(text)
-            if text == "Bufor dostępny":
-                btn.setObjectName("primary")
-            btn.clicked.connect(lambda checked=False, t=text: mock_message(self, t))
-            controls.addWidget(btn)
-        controls.addStretch(1)
-        self.root.addLayout(controls)
+    def __init__(self, go_home, store):
+        super().__init__("Półprodukty / bufory", go_home,
+            "Przyjęcie zwiększa zapas. Zużycie pobiera sztuki z rezerwacji wybranego ZL.")
+        self.store = store
+        self.symbol, self.movement, self.code = QComboBox(), QComboBox(), QComboBox()
+        self.symbol.setEditable(True)
+        self.symbol.setMinimumWidth(sp(165))
+        self.movement.addItems(["Przyjęcie", "Rezerwacja", "Zwolnienie", "Zużycie"])
+        self.code.setEnabled(False)
+        self.movement.currentIndexChanged.connect(lambda i: self.code.setEnabled(i != 0))
+        self.qty = quantity_input()
+        action_row(self, [("Symbol", self.symbol), ("Ruch", self.movement), ("ZL", self.code),
+                          ("Szt.", self.qty)], "Zapisz ruch", self.record)
+        self.table = compact_table(["Symbol", "Stan", "Rezerwacje", "Wolne"], [], [280,140,150,140], 190)
+        self.table.cellClicked.connect(lambda i, _: self.symbol.setCurrentText(self.table.item(i,0).text()))
+        self.root.addWidget(self.table)
+        self.root.addWidget(QLabel("Historia ruchów • od najnowszego"))
+        self.history = compact_table(["Data lokalna", "Symbol", "Ruch", "ZL", "Szt.", "Zapisał"],
+                                     [], [200,220,150,160,100,170], 220)
+        self.root.addWidget(self.history)
 
-        rows = [
-            ["P-135-L", "1.435.135", "Element laserowy SC600", "420", "0", "Laser"],
-            ["P-068-L", "1.380.68", "Element laserowy SC200", "860", "300", "Laser"],
-            ["P-500-G", "1.435.68", "Element po gięciu SC500", "120", "80", "Giętarki"],
-        ]
-        table = compact_table(
-            ["Półprodukt", "Produkt", "Nazwa", "Dostępne", "Zarezerwowane", "Ostatni dział"],
-            rows,
-            [150, 150, 300, 110, 130, 150],
-            250,
-        )
-        self.root.addWidget(table, alignment=Qt.AlignLeft)
+    def refresh_data(self):
+        rows = self.store.buffer_overview()
+        last = self.symbol.currentText()
+        self.symbol.clear()
+        self.symbol.addItems(sorted({r["symbol"] for r in rows} |
+            {r["symbol"] for r in self.store.list_products(kind="PÓŁPRODUKT")}))
+        self.symbol.setCurrentText(last)
+        self.code.clear()
+        self.code.addItems([r["code"] for r in self.store.list_orders()])
+        fill_table(self.table, [[r[k] for k in ("symbol","stock","reserved","free")] for r in rows])
+        fill_table(self.history, [[local_stamp(r["stamp"]), r["symbol"], r["movement"],
+            r["code"] or "—", r["qty"], r["actor"]] for r in self.store.buffer_history()])
 
-        info = QFrame()
-        info.setObjectName("panel")
-        info.setMaximumWidth(sp(1000))
-        il = QVBoxLayout(info)
-        il.addWidget(section_heading("Zasada modelu"))
-        hint = QLabel(
-            "Półprodukt nie jest na sztywno dzieckiem zlecenia. Może należeć do produktu, "
-            "trafić do bufora, a dopiero później zostać zarezerwowany i zużyty przez konkretne ZL."
-        )
-        hint.setWordWrap(True)
-        hint.setObjectName("hint")
-        il.addWidget(hint)
-        self.root.addWidget(info, alignment=Qt.AlignLeft)
-        self.root.addStretch(1)
+    def record(self):
+        code = self.code.currentText() if self.movement.currentIndex() else ""
+        args = self.symbol.currentText(), self.movement.currentText(), self.qty.value(), code
+        confirmed_action(self, f"{args[1]} • {args[0]} • {args[2]} szt. {code}?",
+                         lambda: self.store.buffer_move(*args))
+
+
+def local_stamp(value):
+    return datetime.fromisoformat(value).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+class PieceworkPage(PageBase):
+    def __init__(self, go_home, store):
+        super().__init__("Akord • rozliczenie testowe", go_home,
+            "Podziel zgłoszenie dobrych sztuk między pracowników. Stawkę wpisz w groszach za sztukę.")
+        self.store = store
+        self.events = compact_table(["ID", "Wykonanie", "ZL", "Dział", "Dobre", "Do podziału"],
+                                    [], [80,190,155,240,100,145], 175)
+        self.root.addWidget(self.events)
+        self.worker, self.qty, self.cents = QComboBox(), quantity_input(), quantity_input()
+        self.worker.setMinimumWidth(sp(200))
+        action_row(self, [("Pracownik", self.worker), ("Szt.", self.qty), ("Gr/szt.", self.cents)],
+                   "Zatwierdź", self.approve)
+        self.summary = QLabel()
+        self.root.addWidget(self.summary)
+        self.headers = ["ID", "Pracownik", "ZL", "Dział", "Szt.", "Gr/szt.", "Kwota zł", "Stan", "Wykonanie", "Zatwierdził"]
+        self.history = compact_table(self.headers, [], [55,160,110,140,65,80,100,110,165,140], 200)
+        self.root.addWidget(self.history)
+        actions = QHBoxLayout()
+        for label, func in [("Anuluj zaznaczone", self.cancel), ("Eksport rozliczeń CSV", self.export)]:
+            btn = QPushButton(label)
+            btn.clicked.connect(func)
+            actions.addWidget(btn)
+        actions.addStretch()
+        self.root.addLayout(actions)
+
+    def refresh_data(self):
+        self.events.clearSelection()
+        self.history.clearSelection()
+        self.worker.clear()
+        for e in self.store.list_employees(active_only=True):
+            self.worker.addItem(e["name"], e["id"])
+        fill_table(self.events, [[r["id"],local_stamp(r["stamp"]),r["code"],r["department"],
+            r["qty"],r["qty"]-r["assigned"]] for r in self.store.piecework_events() if r["qty"]>r["assigned"]])
+        self.rows = []
+        total = 0
+        for r in self.store.piecework_history():
+            value = 0 if r["void_at"] else r["qty"] * r["cents"]
+            total += value
+            self.rows.append([r["id"],r["name"],r["code"],r["department"],r["qty"],r["cents"],
+                f"{value//100},{value%100:02d}", "Anulowano" if r["void_at"] else "Aktywne",
+                local_stamp(r["work_date"]),r["actor"]])
+        self.summary.setText(f"Razem • cała historia • {total//100},{total%100:02d} zł")
+        fill_table(self.history, self.rows)
+
+    def approve(self):
+        if not self.events.selectedItems() or self.worker.currentData() is None:
+            QMessageBox.information(self, "Akord", "Zaznacz zgłoszenie i wybierz pracownika.")
+            return
+        event = int(self.events.item(self.events.currentRow(),0).text())
+        args = event, self.worker.currentData(), self.qty.value(), self.cents.value()
+        confirmed_action(self, f"Zgłoszenie {event} • {self.worker.currentText()} • {args[2]} szt. × {args[3]} gr?",
+                         lambda: self.store.assign_piecework(*args))
+
+    def cancel(self):
+        if self.history.selectedItems():
+            entry = int(self.history.item(self.history.currentRow(),0).text())
+            confirmed_action(self, f"Anulować rozliczenie {entry} i przywrócić sztuki do podziału?",
+                             lambda: self.store.void_piecework(entry))
+
+    def export(self):
+        ReportsPage._export(self)
 
 
 class UserProfilePage(PageBase):
@@ -8034,7 +8207,8 @@ class EmployeesPage(PageBase):
                     )
                 self.table.setItem(row_index, column_index, item)
 
-        history = self.store.list_worker_work_log(limit=300)
+        history = ([] if (getattr(self.store, "identity", {}) or {}).get("role") == "PRACOWNIK"
+                   else self.store.list_worker_work_log(limit=300))
         self.history_table.setRowCount(len(history))
         for row_index, entry in enumerate(history):
             product = "—"
@@ -8334,20 +8508,97 @@ class ShippingPage(PageBase):
     def __init__(self, go_home: Callable, store: MetalboxStore):
         super().__init__("Wysyłki", go_home,
             "Gotowość według ostatniej operacji wyrobu. Jednostki to zgłoszone palety i pojemniki. "
-            "Widok nie potwierdza wysłania towaru.")
+            "Zaznacz ZL i pozycję, aby zarejestrować wydanie.")
         self.store = store
         self.filter = QComboBox()
         self.filter.addItems(["Wszystkie", "Dzisiaj", "Ten tydzień", "Niekompletne", "Z jednostkami"])
         self.filter.currentIndexChanged.connect(self.refresh_data)
-        self.root.addWidget(self.filter, alignment=Qt.AlignLeft)
+        filters = QHBoxLayout()
+        filters.addWidget(self.filter)
+        reference = QPushButton("Porównaj z arkuszem WYSYŁKI")
+        reference.clicked.connect(self.reference)
+        filters.addWidget(reference)
+        back = QPushButton("Wróć do wydań")
+        back.clicked.connect(lambda: self.close_reference() if hasattr(self,"reference_table") else self.refresh_data())
+        filters.addWidget(back)
+        filters.addStretch()
+        self.root.addLayout(filters)
         self.summary = QLabel()
         self.root.addWidget(self.summary)
         self.table = compact_table(
-            ["Termin", "ZL", "Klient", "Gotowe / plan", "Jednostki", "Stan ZL", "Kontrola"],
-            [], [145, 130, 195, 160, 120, 170, 190], 420)
+            ["Termin", "ZL", "Klient", "Gotowe / plan", "Jednostki", "Stan ZL", "Kontrola", "Wydano"],
+            [], [125, 120, 155, 145, 110, 150, 150, 100], 215)
         self.root.addWidget(self.table)
 
+        self.item, self.qty, self.doc = QComboBox(), quantity_input(), QLineEdit()
+        self.item.setMinimumWidth(sp(300))
+        self.table.itemSelectionChanged.connect(self.selected)
+        action_row(self, [("Pozycja", self.item), ("Szt.", self.qty), ("Nr WZ", self.doc)],
+                   "Wydaj", self.issue)
+        self.history = compact_table(["Wydanie", "WZ", "Poz.", "Symbol", "Szt.", "Wydał"],
+                                     [], [190,165,80,220,90,160], 160)
+        self.root.addWidget(self.history)
+        self.code = ""
+
+    def reference(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Wybierz plan", "", "Excel (*.xlsx *.xlsm)")
+        if not path:
+            return
+        from plan_excel import shipping_reference
+        try:
+            snapshot = safe_snapshot(Path(path), PLAN_SNAPSHOT_DIR / "wysylki")
+            rows = shipping_reference(snapshot.path)
+        except (ValueError,OSError) as exc:
+            QMessageBox.warning(self,"Podgląd wysyłek",str(exc))
+            return
+        if not hasattr(self,"reference_table"):
+            self.reference_table = compact_table(["Excel • data","ZL","Opis","Szt.","Kol. D","Wydane ZL w bazie"],
+                                                  [],[160,115,365,90,100,180],215)
+            self.root.insertWidget(self.root.indexOf(self.table)+1,self.reference_table)
+            self.reference_table.hide()
+        shipped = {r["code"]:r["shipped"] for r in self.store.shipping_overview()}
+        fill_table(self.reference_table, [r+[shipped.get(self.store._normalize_plan_order_code(r[1]),"—")] for r in rows])
+        self.reference_table.show()
+        self.table.hide()
+        self.table.clearSelection()
+        self.filter.setEnabled(False)
+        self.summary.setText("Archiwum Excel • ilość w bazie dotyczy całego ZL. Dwuklik w tabeli wraca do wydań.")
+        if not getattr(self,"_ref_connected",False):
+            self.reference_table.cellDoubleClicked.connect(self.close_reference)
+            self._ref_connected=True
+
+    def close_reference(self, *_):
+        self.reference_table.hide()
+        self.table.show()
+        self.filter.setEnabled(True)
+        self.refresh_data()
+
+    def selected(self):
+        self.item.clear()
+        self.code = ""
+        if not self.table.selectedItems():
+            self.history.setRowCount(0)
+            return
+        self.code = self.table.item(self.table.currentRow(),1).text()
+        for r in self.store.delivery_items(self.code):
+            free = min(r["quantity"],r["ready"]) - r["shipped"]
+            self.item.addItem(f'{r["position_no"]}. {r["symbol"]} • do wydania {free}',r["id"])
+        fill_table(self.history, [[local_stamp(r["stamp"]),r["document"],r["position_no"],
+            r["symbol"],r["qty"],r["actor"]] for r in self.store.delivery_history(self.code)])
+
+    def issue(self):
+        if not self.code or not self.item.currentData():
+            QMessageBox.information(self, "Wydanie", "Zaznacz zlecenie i pozycję.")
+            return
+        args = self.code, self.item.currentData(), self.qty.value(), self.doc.text()
+        confirmed_action(self, f"Wydanie {args[0]} • {self.item.currentText()} • {args[2]} szt. • {args[3]}?",
+                         lambda: self.store.deliver(*args))
+
     def refresh_data(self, *_):
+        if hasattr(self,"reference_table"):
+            self.reference_table.hide()
+            self.table.show()
+            self.filter.setEnabled(True)
         today = datetime.now().date()
         start = today - timedelta(days=today.weekday())
         mode = self.filter.currentText()
@@ -8368,7 +8619,8 @@ class ShippingPage(PageBase):
                 continue
             check = "Brak technologii" if item["missing"] else ("Komplet" if complete else "Niekompletne")
             rows.append([item["deadline"] or "—", item["code"], item["client"],
-                         f'{item["ready"]} / {item["quantity"]}', item["units"], item["status"], check])
+                         f'{item["ready"]} / {item["quantity"]}', item["units"], item["status"], check, item["shipped"]])
+        self.table.clearSelection()
         fill_table(self.table, rows)
         self.summary.setText(f"Liczba zleceń w widoku: {len(rows)}")
 
@@ -8376,7 +8628,7 @@ class ShippingPage(PageBase):
 class ReportsPage(PageBase):
     def __init__(self, go_home: Callable, store: MetalboxStore):
         super().__init__("Raport wykonania operacji", go_home,
-            "Sztuki liczone na każdej operacji według zgłoszeń. Raport nie nalicza akordu.")
+            "Sztuki liczone na każdej operacji według zgłoszeń. Rozliczenie pracowników otworzysz przyciskiem Akord.")
         self.store = store
         self.rows = []
         filters = QHBoxLayout()
@@ -8392,6 +8644,8 @@ class ReportsPage(PageBase):
         export = QPushButton("Eksport CSV do Excela")
         export.clicked.connect(self._export)
         filters.addWidget(export)
+        self.piecework = QPushButton("Akord")
+        filters.addWidget(self.piecework)
         filters.addStretch(1)
         self.root.addLayout(filters)
         self.summary = QLabel()
@@ -8561,7 +8815,15 @@ class SettingsPage(PageBase):
                 grid.addWidget(frame, idx // 4, idx % 4)
                 continue
             else:
-                btn.clicked.connect(lambda checked=False, t=title: mock_message(self, t))
+                targets = {"Plan produkcji Excel":"planner_page", "Pracownicy / role":"employees_page",
+                           "Widok TV":"tv_page", "Produkty":"products_page", "Raporty / akord":"reports_page",
+                           "Jakość":"quality_page", "Wysyłki":"shipping_page", "Pilotaż":"diagnostics_page"}
+                if title in targets:
+                    btn.clicked.connect(lambda checked=False, target=targets[title]:
+                                        self.window().open_page(getattr(self.window(), target)))
+                else:
+                    btn.setText("W przygotowaniu")
+                    btn.setEnabled(False)
             layout.addWidget(btn)
             grid.addWidget(frame, idx // 4, idx % 4)
         grid.setColumnStretch(4, 1)
@@ -8574,7 +8836,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = config
         self.store = store
-        self.view_state = DevViewState.load()
+        self.identity = getattr(store, "identity", None)
+        self.view_state = (DevViewState(self.identity["role"], self.identity["department"])
+                           if self.identity else DevViewState.load())
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.setMinimumSize(sp(1180), sp(720))
 
@@ -8596,7 +8860,7 @@ class MainWindow(QMainWindow):
         self.product_detail_page = ProductDetailPage(self.go_home, self.store)
         self.products_page = ProductsPage(self.go_home, self.open_product, self.store)
         self.alerts_page = AlertsPage(self.go_home, self.store)
-        self.semiproducts_page = SemiProductsPage(self.go_home)
+        self.semiproducts_page = SemiProductsPage(self.go_home, self.store)
         self.user_profile_page = UserProfilePage(
             self.go_home,
             lambda: self.view_state,
@@ -8606,7 +8870,9 @@ class MainWindow(QMainWindow):
         self.employees_page = EmployeesPage(self.go_home, self.store)
         self.quality_page = QualityPage(self.go_home, self.store)
         self.shipping_page = ShippingPage(self.go_home, self.store)
+        self.piecework_page = PieceworkPage(self.go_home, self.store)
         self.reports_page = ReportsPage(self.go_home, self.store)
+        self.reports_page.piecework.clicked.connect(lambda: self.open_page(self.piecework_page))
         self.tv_page = TVPage(self.go_home, self.store)
         self.settings_page = SettingsPage(
             self.config,
@@ -8630,6 +8896,7 @@ class MainWindow(QMainWindow):
             self.quality_page,
             self.shipping_page,
             self.reports_page,
+            self.piecework_page,
             self.tv_page,
             self.settings_page,
         ):
@@ -8838,12 +9105,16 @@ class MainWindow(QMainWindow):
             self.quality_page,
             self.shipping_page,
             self.reports_page,
+            self.piecework_page,
             self.tv_page,
             self.settings_page,
             self.diagnostics_page,
         }
 
     def apply_dev_view_state(self, role: str, department: str) -> None:
+        if self.identity:
+            QMessageBox.information(self, "Konto LAN", "Rolę i dział ustala administrator serwera.")
+            return
         role = role.strip().upper()
         if role not in {"PRACOWNIK", "BRYGADZISTA", "KIEROWNIK", "ADMIN"}:
             role = "PRACOWNIK"
@@ -9000,7 +9271,7 @@ class MainWindow(QMainWindow):
         titles.addWidget(brand)
         titles.addWidget(self.home_subtitle)
 
-        mode = "TRYB TESTOWY" if self.config.test_mode else "STANOWISKO"
+        mode = ("LAN • " + self.identity["name"] if self.identity else "LOKALNY TEST")
         connection = QLabel(f"● {mode} • {self.config.server_ip or 'SERWER'} • {self.config.station_name}")
         connection.setObjectName("connectionWarning" if self.config.test_mode else "connection")
 
@@ -9136,6 +9407,7 @@ class MainWindow(QMainWindow):
         self.config.station_name = dialog.station_edit.text().strip() or "Stanowisko produkcyjne"
         self.config.inactivity_seconds = dialog.timeout_spin.value()
         self.config.test_mode = dialog.use_test_mode
+        self.config.lan = dialog.remote is not None
         self.config.configured = True
         self.config.save()
         app_log(
@@ -9145,7 +9417,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "Zapisano",
-            "Konfiguracja została zapisana. Uruchom ponownie Metalbox, aby odświeżyć nagłówek.",
+            "Konfiguracja została zapisana. Uruchom ponownie Metalbox, aby przełączyć bazę. Do tego czasu pracujesz na dotychczasowych danych.",
         )
 
 
@@ -9557,6 +9829,16 @@ QScrollBar::handle:horizontal {
 """
 
 
+def isolate_lan_files(host, account):
+    global MULTI_PLAN_SOURCES_DIR, PLAN_SNAPSHOT_DIR, PLAN_COLUMN_MAPPING_FILE
+    scope = hashlib.sha256(json.dumps([host,account]).encode()).hexdigest()[:20]
+    folder = DEV_DATA_DIR / "lan" / scope
+    folder.mkdir(parents=True, exist_ok=True)
+    MULTI_PLAN_SOURCES_DIR = folder / "sources"
+    PLAN_SNAPSHOT_DIR = folder / "snapshots"
+    PLAN_COLUMN_MAPPING_FILE = folder / "mapping.json"
+
+
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
@@ -9569,7 +9851,8 @@ def main() -> int:
         return 0
 
     config = ClientConfig.load()
-    if not config.configured:
+    store = None
+    if not config.configured or config.lan:
         dialog = ConnectionDialog(config)
         if dialog.exec() != QDialog.Accepted:
             return 0
@@ -9577,36 +9860,54 @@ def main() -> int:
         config.station_name = dialog.station_edit.text().strip() or "Stanowisko produkcyjne"
         config.inactivity_seconds = dialog.timeout_spin.value()
         config.test_mode = dialog.use_test_mode
+        store = dialog.remote
+        config.lan = store is not None
         config.configured = True
         config.save()
 
     DEV_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    store = MetalboxStore(DEV_DB_FILE)
-    seeded = store.seed_development_data()
-    progress_seeded = store.ensure_development_progress_seeded()
-    employees_seeded = store.ensure_development_employees_seeded()
-    products_seeded = store.ensure_development_products_seeded()
+    if store is not None:
+        isolate_lan_files(config.server_ip, store.identity["name"])
+    else:
+        config.test_mode = True
+        if DEV_DB_FILE.exists():
+            import sqlite3
+            backup = DEV_DATA_DIR / "before-0.1.31.0.sqlite3"
+            if not backup.exists():
+                temp = backup.with_suffix(".tmp-" + secrets.token_hex(6))
+                with sqlite3.connect(DEV_DB_FILE) as src, sqlite3.connect(temp) as dst:
+                    src.backup(dst)
+                    if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        raise RuntimeError("Nie można potwierdzić kopii bazy.")
+                dst.close()
+                src.close()
+                os.replace(temp, backup)
+        store = MetalboxStore(DEV_DB_FILE)
+        seeded = store.seed_development_data()
+        progress_seeded = store.ensure_development_progress_seeded()
+        employees_seeded = store.ensure_development_employees_seeded()
+        products_seeded = store.ensure_development_products_seeded()
 
-    hint_import = {"inserted": 0, "total": 0}
-    try:
-        hint_entries = [
-            line.strip()
-            for line in PRODUCT_HINTS_FILE.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        hint_import = store.import_product_hints(hint_entries)
-    except OSError as exc:
-        app_log(f"Brak źródła podpowiedzi produktów: {PRODUCT_HINTS_FILE} • {exc}", "WARN")
+        hint_import = {"inserted": 0, "total": 0}
+        try:
+            hint_entries = [
+                line.strip()
+                for line in PRODUCT_HINTS_FILE.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            hint_import = store.import_product_hints(hint_entries)
+        except OSError as exc:
+            app_log(f"Brak źródła podpowiedzi produktów: {PRODUCT_HINTS_FILE} • {exc}", "WARN")
 
-    app_log(
-        f"Baza Development gotowa: {DEV_DB_FILE} • "
-        f"seed={'tak' if seeded else 'nie'} • "
-        f"postęp_seed={'tak' if progress_seeded else 'nie'} • "
-        f"pracownicy_seed={'tak' if employees_seeded else 'nie'} • "
-        f"produkty_seed={'tak' if products_seeded else 'nie'} • "
-        f"podpowiedzi={hint_import.get('total', 0)} "
-        f"(nowe {hint_import.get('inserted', 0)})"
-    )
+        app_log(
+            f"Baza Development gotowa: {DEV_DB_FILE} • "
+            f"seed={'tak' if seeded else 'nie'} • "
+            f"postęp_seed={'tak' if progress_seeded else 'nie'} • "
+            f"pracownicy_seed={'tak' if employees_seeded else 'nie'} • "
+            f"produkty_seed={'tak' if products_seeded else 'nie'} • "
+            f"podpowiedzi={hint_import.get('total', 0)} "
+            f"(nowe {hint_import.get('inserted', 0)})"
+        )
 
     window = MainWindow(config, store)
     window.showFullScreen()
